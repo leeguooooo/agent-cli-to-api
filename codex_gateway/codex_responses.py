@@ -292,7 +292,7 @@ def _convert_openai_tools_for_codex(tools: list[Any]) -> list[dict[str, Any]]:
 
 
 def _convert_openai_tool_choice_for_codex(choice: Any) -> Any:
-    if choice in {"auto", "none"}:
+    if isinstance(choice, str) and choice in {"auto", "none"}:
         return choice
     if isinstance(choice, dict) and choice.get("type") == "function":
         func = choice.get("function")
@@ -692,6 +692,7 @@ async def collect_codex_responses_text_and_usage(
     chunks: list[str] = []
     usage: dict[str, Any] | None = None
     tool_calls: list[dict[str, Any]] | None = None
+    completed_tool_items: dict[str, dict[str, Any]] = {}
     images: list[dict[str, Any]] = []
     incomplete_message: str | None = None
 
@@ -710,6 +711,9 @@ async def collect_codex_responses_text_and_usage(
             chunks.append(evt["text"])
         if t == "response.output_item.done":
             item = evt.get("item")
+            if isinstance(item, dict):
+                for call in extract_codex_tool_calls({"output": [item]}):
+                    completed_tool_items[call["id"]] = call
             if isinstance(item, dict) and item.get("type") == "image_generation_call":
                 b64 = item.get("result")
                 if isinstance(b64, str) and b64:
@@ -742,6 +746,10 @@ async def collect_codex_responses_text_and_usage(
                 parsed = extract_codex_tool_calls(resp)
                 if parsed:
                     tool_calls = parsed
+                elif completed_tool_items:
+                    # Some backend completion events omit output items already
+                    # emitted as done. Publish calls only after completion.
+                    tool_calls = list(completed_tool_items.values())
             break
 
     if incomplete_message and not chunks and not images and not tool_calls:
