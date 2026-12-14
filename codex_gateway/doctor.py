@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .claude_oauth import maybe_refresh_claude_oauth
 from .codex_responses import load_codex_auth
+from .config import resolve_bin
 from .gemini_cloudcode import load_gemini_creds
 
 
@@ -56,7 +57,8 @@ def _fmt_status(ok: bool, *, required: bool) -> str:
 
 
 def _which(name: str) -> str | None:
-    return shutil.which(name)
+    # Same lookup the service uses, so doctor agrees with launchd's minimal PATH.
+    return resolve_bin(name)
 
 
 def _check_binary(label: str, bin_name: str, *, required: bool) -> CheckResult:

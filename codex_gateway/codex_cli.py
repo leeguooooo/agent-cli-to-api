@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import ApprovalPolicy, SandboxMode
+from .config import ApprovalPolicy, SandboxMode, resolve_bin
 
 _GATEWAY_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_CODEX_CLI_HOME = str(_GATEWAY_ROOT / ".codex-gateway-home")
@@ -18,13 +18,7 @@ def _codex_bin() -> str:
     configured = os.environ.get("CODEX_BIN", "").strip()
     if configured:
         return configured
-    found = shutil.which("codex")
-    if found:
-        return found
-    for candidate in ("/opt/homebrew/bin/codex", "/usr/local/bin/codex"):
-        if Path(candidate).exists():
-            return candidate
-    return "codex"
+    return resolve_bin("codex") or "codex"
 
 
 @dataclass(frozen=True)

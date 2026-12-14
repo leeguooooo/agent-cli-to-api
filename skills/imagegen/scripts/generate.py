@@ -51,7 +51,9 @@ def _read_base_file() -> str | None:
 
 DEFAULT_BASE = os.environ.get("CODEX_API_BASE_URL") or _read_base_file() or "http://127.0.0.1:8000"
 DEFAULT_TOKEN = os.environ.get("CODEX_API_TOKEN") or _read_token_file() or "devtoken"
-DEFAULT_MODEL = os.environ.get("CODEX_API_IMAGE_MODEL", "gpt-6.3-astra")
+# Unset: let the gateway pick its default model (the newest Codex model), so a new
+# model release needs no change here.
+DEFAULT_MODEL = os.environ.get("CODEX_API_IMAGE_MODEL") or None
 
 
 def _build_prompt(user_prompt: str, size: str | None, output_format: str) -> str:
@@ -130,17 +132,19 @@ def main() -> int:
     parser.add_argument("--token", default=DEFAULT_TOKEN,
                         help="Gateway bearer token (default: read from $CODEX_API_TOKEN)")
     parser.add_argument("--model", default=DEFAULT_MODEL,
-                        help=f"Chat model that hosts the image_generation tool (default: {DEFAULT_MODEL})")
+                        help="Chat model that hosts the image_generation tool "
+                             "(default: $CODEX_API_IMAGE_MODEL, else the gateway's default model)")
     parser.add_argument("--timeout", type=int, default=180, help="Request timeout in seconds")
     parser.add_argument("--quiet", action="store_true", help="Print only the output path")
     args = parser.parse_args()
 
     user_prompt = _build_prompt(args.prompt, args.size, args.format)
     body = {
-        "model": args.model,
         "stream": False,
         "messages": [{"role": "user", "content": user_prompt}],
     }
+    if args.model:
+        body["model"] = args.model
 
     if not args.quiet:
         print(f"-> POST {args.base_url}/v1/chat/completions", file=sys.stderr)

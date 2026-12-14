@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import shutil
 import shlex
@@ -19,7 +20,8 @@ GatewayProvider = Literal["auto", "codex", "cursor-agent", "claude", "gemini"]
 
 _GATEWAY_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 _DEFAULT_CODEX_CLI_HOME = os.path.join(_GATEWAY_ROOT, ".codex-gateway-home")
-_FALLBACK_CODEX_VERSION = "0.130.0"
+# Floor for the reported Codex client version when nothing newer can be found.
+_FALLBACK_CODEX_VERSION = "0.177.0"
 
 
 def _maybe_load_dotenv(path: Path) -> None:
@@ -336,21 +338,48 @@ def _env_json_dict_str_str(name: str) -> dict[str, str]:
     return out
 
 
-def _detect_codex_cli_version() -> str:
-    # Prefer the installed binary over ~/.codex/version.json. The cache can lag behind
-    # an app/CLI upgrade, and the backend gates some models by this reported version.
-    codex_bin = shutil.which("codex")
-    if not codex_bin:
-        # launchd starts the gateway with a minimal PATH, so also look where the
-        # installers put the CLI (`~/.local/bin` is the Codex standalone installer).
-        for candidate in (
-            Path.home() / ".local" / "bin" / "codex",
-            Path("/opt/homebrew/bin/codex"),
-            Path("/usr/local/bin/codex"),
-        ):
-            if candidate.exists():
-                codex_bin = str(candidate)
-                break
+_SEMVER_RE = re.compile(r"\b(\d+\.\d+\.\d+)\b")
+
+
+def _user_bin_dirs() -> list[Path]:
+    # Where the standalone installers, npm/bun globals and Homebrew put CLIs. launchd
+    # starts the gateway with a minimal PATH (/usr/bin:/bin:...), so look here too.
+    home = Path.home()
+    return [
+        home / ".local" / "bin",
+        home / ".npm-global" / "bin",
+        home / ".bun" / "bin",
+        home / ".volta" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ]
+
+
+def resolve_bin(name: str) -> str | None:
+    """Find an executable by name (or path) even when PATH is minimal."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    if os.sep in name:
+        p = Path(name).expanduser()
+        return str(p) if p.exists() else None
+    found = shutil.which(name)
+    if found:
+        return found
+    for d in _user_bin_dirs():
+        candidate = d / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _version_key(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in v.split("."))
+
+
+def _codex_version_candidates(codex_cli_home: str | None) -> list[str]:
+    out: list[str] = [_FALLBACK_CODEX_VERSION]
+    codex_bin = resolve_bin(os.environ.get("CODEX_BIN", "").strip() or "codex")
     if codex_bin:
         try:
             proc = subprocess.run(
@@ -358,33 +387,73 @@ def _detect_codex_cli_version() -> str:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=2,
+                timeout=5,
             )
         except Exception:
             pass
         else:
-            text = f"{proc.stdout}\n{proc.stderr}"
-            match = re.search(r"\b(\d+\.\d+\.\d+)\b", text)
-            if match:
-                return match.group(1)
+            m = _SEMVER_RE.search(f"{proc.stdout}\n{proc.stderr}")
+            if m:
+                out.append(m.group(1))
 
-    # Fall back to ~/.codex/version.json for launchd-style envs where PATH may not
-    # include the CLI location.
-    try:
-        version_file = Path.home() / ".codex" / "version.json"
-        if version_file.exists():
-            data = json.loads(version_file.read_text())
-            v = data.get("latest_version")
+    homes = [Path.home() / ".codex"]
+    if codex_cli_home:
+        homes.append(Path(codex_cli_home) / ".codex")
+    for home in homes:
+        # The CLI records the version it fetched the model list with, and the version
+        # it last saw published. Either can be newer than a CLI we failed to find.
+        for name, key in (("models_cache.json", "client_version"), ("version.json", "latest_version")):
+            try:
+                data = json.loads((home / name).read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            v = data.get(key) if isinstance(data, dict) else None
             if isinstance(v, str) and re.fullmatch(r"\d+\.\d+\.\d+", v):
-                return v
-    except Exception:
-        pass
+                out.append(v)
+    return out
 
-    return _FALLBACK_CODEX_VERSION
+
+def _detect_codex_cli_version(codex_cli_home: str | None = None) -> str:
+    """The newest Codex client version we can find.
+
+    The backend gates models by the reported version (e.g. gpt-6.3-astra needs 0.177.0+),
+    so take the maximum over every source instead of the first one that answers.
+    """
+    return max(_codex_version_candidates(codex_cli_home), key=_version_key)
+
+
+_codex_version_cache: dict[str, str] = {}
+
+
+def current_codex_version() -> str:
+    v = _codex_version_cache.get("value")
+    if not v:
+        v = _detect_codex_cli_version(_env_codex_cli_home())
+        _codex_version_cache["value"] = v
+    return v
+
+
+def refresh_codex_version() -> tuple[str, str]:
+    """Re-detect the Codex client version (blocking; run it off the event loop).
+
+    Returns (old, new).
+    """
+    old = _codex_version_cache.get("value") or ""
+    new = _detect_codex_cli_version(_env_codex_cli_home())
+    _codex_version_cache["value"] = new
+    return old, new
+
+
+def _env_codex_cli_home() -> str | None:
+    if _env_bool("CODEX_USE_SYSTEM_CODEX_HOME", False):
+        return None
+    return os.environ.get("CODEX_CLI_HOME", "").strip() or None
 
 
 def _default_codex_user_agent(version: str) -> str:
-    return f"codex_cli_rs/{version} (Mac OS 26.0.1; arm64) Apple_Terminal/464"
+    mac_ver = platform.mac_ver()[0] or "26.0.1"
+    arch = platform.machine() or "arm64"
+    return f"codex_cli_rs/{version} (Mac OS {mac_ver}; {arch}) Apple_Terminal/464"
 
 
 @dataclass(frozen=True)
@@ -411,6 +480,10 @@ class Settings:
     # Pinned Codex model. Empty or "auto" follows the newest model Codex lists, so new
     # OpenAI releases are picked up without a gateway release (see `default_model`).
     codex_model: str = _env_str("CODEX_MODEL", "").strip()
+    # When the backend rejects the requested model, answer with the default model instead
+    # (the reply names the model that answered and carries X-Gateway-Model-Fallback).
+    # Set CODEX_MODEL_FALLBACK=0 to return the error instead.
+    codex_model_fallback: bool = _env_bool("CODEX_MODEL_FALLBACK", True)
     # Some local Codex configs default to xhigh, which is not accepted by all models.
     model_reasoning_effort: str | None = (
         _env_str("CODEX_MODEL_REASONING_EFFORT", "low").strip() or None
@@ -442,11 +515,11 @@ class Settings:
         "CODEX_CODEX_BASE_URL",
         "https://chatgpt.com/backend-api/codex",
     )
-    codex_responses_version: str = _env_str("CODEX_CODEX_VERSION", _detect_codex_cli_version())
-    codex_responses_user_agent: str = _env_str(
-        "CODEX_CODEX_USER_AGENT",
-        _default_codex_user_agent(codex_responses_version),
-    )
+    # Pin the Codex client version / User-Agent sent to the backend. When unset the
+    # gateway reports the newest version it can find and re-checks it periodically
+    # (see `codex_responses_version`).
+    codex_version_override: str = _env_str("CODEX_CODEX_VERSION", "").strip()
+    codex_user_agent_override: str = _env_str("CODEX_CODEX_USER_AGENT", "").strip()
     codex_allow_tools: bool = _env_bool("CODEX_CODEX_ALLOW_TOOLS", True)
 
     # Optional other agent CLIs (multi-provider).
@@ -462,7 +535,7 @@ class Settings:
     # client-sent model string (still accepted for OpenAI client compatibility).
     allow_client_model_override: bool = _env_bool("CODEX_ALLOW_CLIENT_MODEL_OVERRIDE", False)
 
-    cursor_agent_bin: str = os.environ.get("CURSOR_AGENT_BIN", "cursor-agent")
+    cursor_agent_bin: str = os.environ.get("CURSOR_AGENT_BIN") or resolve_bin("cursor-agent") or "cursor-agent"
     # Cursor Agent workspace can be decoupled from CODEX_WORKSPACE to avoid leaking/reading a repo
     # when using cursor-agent for non-coding tasks (e.g. phone UI automation).
     cursor_agent_workspace: str | None = (_env_str("CURSOR_AGENT_WORKSPACE", "").strip() or None)
@@ -477,7 +550,7 @@ class Settings:
         default_factory=lambda: shlex.split(os.environ.get("CURSOR_AGENT_EXTRA_ARGS", "") or "")
     )
 
-    claude_bin: str = os.environ.get("CLAUDE_BIN", "claude")
+    claude_bin: str = os.environ.get("CLAUDE_BIN") or resolve_bin("claude") or "claude"
     claude_model: str | None = (_env_str("CLAUDE_MODEL", "").strip() or None)
     # Claude direct OAuth mode (CLIProxyAPI-style). When enabled, the gateway calls the
     # upstream Anthropic HTTP API directly, using a locally cached OAuth access token.
@@ -492,7 +565,7 @@ class Settings:
     # Inference endpoint base URL.
     claude_api_base_url: str = _env_str("CLAUDE_API_BASE_URL", "https://api.anthropic.com").strip()
 
-    gemini_bin: str = os.environ.get("GEMINI_BIN", "gemini")
+    gemini_bin: str = os.environ.get("GEMINI_BIN") or resolve_bin("gemini") or "gemini"
     gemini_model: str | None = (_env_str("GEMINI_MODEL", "").strip() or None)
     # Gemini "CLI" direct upstream (Cloud Code Assist) mode (CLIProxyAPI-style).
     # Uses the local Gemini CLI OAuth cache by default, so no API key is needed.
@@ -581,6 +654,14 @@ class Settings:
     )
     audit_redact_headers: bool = _env_bool("CODEX_AUDIT_REDACT_HEADERS", True)
     log_redact_authorization: bool = _env_bool("CODEX_LOG_REDACT_AUTHORIZATION", True)
+
+    @property
+    def codex_responses_version(self) -> str:
+        return self.codex_version_override or current_codex_version()
+
+    @property
+    def codex_responses_user_agent(self) -> str:
+        return self.codex_user_agent_override or _default_codex_user_agent(self.codex_responses_version)
 
     @property
     def default_model(self) -> str:

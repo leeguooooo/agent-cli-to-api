@@ -158,6 +158,20 @@ Use `CODEX_PROVIDER=auto` and select providers per-request by prefixing `model`:
   OpenAI models are picked up without upgrading the gateway. `/v1/models` advertises the
   same live list. Set `CODEX_MODEL=<slug>` to pin one, or `CODEX_ADVERTISED_MODELS` to
   override the list.
+- The backend gates models by the Codex client version the gateway reports. The gateway
+  reports the newest version it can find (the `codex` CLI, `~/.codex/models_cache.json`,
+  `~/.codex/version.json`) and re-checks it every 10 minutes, so a CLI upgrade needs no
+  restart. `CODEX_CODEX_VERSION` pins it.
+- When the backend rejects the requested model, the gateway first re-checks the client
+  version and retries the same model if it changed. Otherwise it answers with the default
+  model: the reply's `model` names the model that answered and the response carries
+  `X-Gateway-Model-Fallback: <requested> -> <used>`. Set `CODEX_MODEL_FALLBACK=0` to get
+  the upstream error instead.
+- Upstream errors keep their status (e.g. 429 with `Retry-After`; `X-Should-Retry: false`
+  when the plan's usage limit is reached). An error during a stream is sent as an
+  OpenAI `{"error": ...}` event (Anthropic `event: error` on `/v1/messages`) with no
+  finish chunk, never as assistant text.
+- `GET /healthz` returns the gateway version, git commit and the Codex client version.
 - Web search is enabled by default for the Codex backend API (`CODEX_ENABLE_SEARCH=1`).
   The gateway adds the native Responses `web_search` tool to Codex `/responses`
   requests.

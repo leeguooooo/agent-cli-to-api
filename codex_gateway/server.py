@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.metadata
 import ipaddress
 import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -41,9 +43,12 @@ from .codex_responses import (
     load_codex_auth,
     maybe_refresh_codex_auth,
     warmup_codex_auth,
+    UpstreamHTTPError,
+    UpstreamStreamError,
+    codex_stream_error_from_event,
 )
 from .codex_models import available_codex_models, refresh_codex_models
-from .config import settings
+from .config import refresh_codex_version, settings
 from .claude_oauth import generate_oauth as claude_oauth_generate
 from .claude_oauth import iter_oauth_stream_events as iter_claude_oauth_events
 from .gemini_cloudcode import generate_cloudcode as gemini_cloudcode_generate
@@ -79,7 +84,45 @@ from .stream_json_cli import (
     iter_stream_json_events,
 )
 
-app = FastAPI(title="agent-cli-to-api", version="0.1.0")
+def _gateway_version() -> str:
+    # The checkout's pyproject is the truth for a source install; package metadata can
+    # lag until the environment is re-synced.
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+    try:
+        import tomllib
+
+        with open(os.path.join(root, "pyproject.toml"), "rb") as fh:
+            v = tomllib.load(fh).get("project", {}).get("version")
+        if isinstance(v, str) and v:
+            return v
+    except Exception:
+        pass
+    try:
+        return importlib.metadata.version("agent-cli-to-api")
+    except Exception:
+        return "unknown"
+
+
+def _gateway_git_sha() -> str | None:
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+    try:
+        out = subprocess.run(
+            ["git", "-C", root, "rev-parse", "--short", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return None
+    sha = out.stdout.strip()
+    return sha if out.returncode == 0 and sha else None
+
+
+_GATEWAY_VERSION = _gateway_version()
+_GATEWAY_GIT_SHA = _gateway_git_sha()
+
+app = FastAPI(title="agent-cli-to-api", version=_GATEWAY_VERSION)
 logger = logging.getLogger("uvicorn.error")
 
 # Ensure logger always outputs to stderr (uvicorn may not configure handlers in non-TTY / launchd).
@@ -422,6 +465,50 @@ def _looks_like_unsupported_model_error(message: str) -> bool:
     return ("model is not supported" in lowered) or ("not supported when using codex" in lowered)
 
 
+def _is_codex_auth_error(err: BaseException) -> bool:
+    """A 401 means the access token expired; refresh it. Other 403s (e.g. a plan without
+    Codex) must not spend the rotating refresh token."""
+    if isinstance(err, UpstreamHTTPError):
+        if err.status_code == 401:
+            return True
+        if err.status_code == 403:
+            return (err.error_code or "") in {"token_expired", "invalid_token", "token_invalidated"}
+        return False
+    msg = str(err)
+    return "codex responses failed: 401" in msg
+
+
+_VERSION_RETRY_MARK = "\x00codex-version-retry"
+
+
+async def _next_codex_model_after_unsupported(resp_id: str, model: str, tried: set[str]) -> str | None:
+    """Pick what to try after the backend said `model` is not supported.
+
+    1. Re-detect the Codex client version (the backend gates models by it). If it moved,
+       refresh the model list and retry the same model once.
+    2. Otherwise fall back to the default model, unless CODEX_MODEL_FALLBACK=0.
+    """
+    tried.add(model)
+    if _VERSION_RETRY_MARK not in tried and not settings.codex_version_override:
+        tried.add(_VERSION_RETRY_MARK)
+        old, new = await asyncio.to_thread(refresh_codex_version)
+        if new != old:
+            logger.warning("[%s] codex client version %s -> %s; retrying %s", resp_id, old, new, model)
+            await refresh_codex_models(
+                codex_cli_home=settings.codex_cli_home,
+                base_url=settings.codex_responses_base_url,
+                version=new,
+                user_agent=settings.codex_responses_user_agent,
+            )
+            return model
+    fallback = settings.default_model
+    if settings.codex_model_fallback and fallback and fallback not in tried:
+        tried.add(fallback)
+        logger.warning("[%s] codex model unsupported: %s -> fallback=%s", resp_id, model, fallback)
+        return fallback
+    return None
+
+
 def _should_use_codex_backend(
     *,
     provider: str,
@@ -560,20 +647,53 @@ def _check_auth(authorization: str | None) -> None:
         raise HTTPException(status_code=403, detail="Invalid token")
 
 
-def _openai_error(message: str, *, status_code: int = 500) -> JSONResponse:
+_OPENAI_ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    409: "conflict_error",
+    413: "invalid_request_error",
+    422: "invalid_request_error",
+    429: "rate_limit_error",
+}
+_ANTHROPIC_ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "request_too_large",
+    422: "invalid_request_error",
+    429: "rate_limit_error",
+    529: "overloaded_error",
+}
+
+
+def _openai_error(
+    message: str,
+    *,
+    status_code: int = 500,
+    code: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
     payload = ErrorResponse(
         error={
             "message": message,
-            "type": "codex_gateway_error",
+            "type": _OPENAI_ERROR_TYPES.get(status_code, "api_error" if status_code >= 500 else "invalid_request_error"),
             "param": None,
-            "code": None,
+            "code": code,
         }
     ).model_dump()
-    return JSONResponse(status_code=status_code, content=payload)
+    return JSONResponse(status_code=status_code, content=payload, headers=headers or None)
 
 
-def _anthropic_error(message: str, *, status_code: int = 500) -> JSONResponse:
-    error_type = "api_error" if status_code >= 500 else "invalid_request_error"
+def _anthropic_error(
+    message: str,
+    *,
+    status_code: int = 500,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    error_type = _ANTHROPIC_ERROR_TYPES.get(status_code, "api_error" if status_code >= 500 else "invalid_request_error")
     return JSONResponse(
         status_code=status_code,
         content={
@@ -583,7 +703,49 @@ def _anthropic_error(message: str, *, status_code: int = 500) -> JSONResponse:
                 "message": message,
             },
         },
+        headers=headers or None,
     )
+
+
+def _stream_error_event(resp_id: str, message: str, status: int, code: str | None) -> str:
+    """An OpenAI-style error event inside a chat completion stream (clients raise on it)."""
+    logger.error("[%s] stream error status=%d %s", resp_id, status, _truncate_for_log(message))
+    _print_error_panel(resp_id, message, status)
+    payload = {
+        "error": {
+            "message": message,
+            "type": _OPENAI_ERROR_TYPES.get(status, "api_error" if status >= 500 else "invalid_request_error"),
+            "code": code,
+            "status": status,
+        }
+    }
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _wants_stream_usage(req: ChatCompletionRequest, request: Request) -> bool:
+    """OpenAI only sends the final usage chunk when stream_options.include_usage is set."""
+    if getattr(request.state, "gateway_include_usage", False):
+        return True
+    extra = getattr(req, "model_extra", None) or {}
+    opts = extra.get("stream_options") if isinstance(extra, dict) else None
+    return bool(isinstance(opts, dict) and opts.get("include_usage"))
+
+
+def _error_meta(err: BaseException) -> tuple[int | None, str | None, dict[str, str]]:
+    """(status, error code, headers to pass to the client) for an upstream failure."""
+    headers: dict[str, str] = {}
+    if isinstance(err, (UpstreamHTTPError, UpstreamStreamError)):
+        status: int | None = err.status_code
+        code = err.error_code
+        retry_after = err.retry_after_seconds()
+        if retry_after is not None:
+            headers["Retry-After"] = str(retry_after)
+        headers.update(extract_codex_usage_headers(err.headers))
+        if status == 429 and (code or "") in {"usage_limit_reached", "usage_not_included"}:
+            # The plan's allowance is used up: tell SDKs not to hammer the vendor.
+            headers["X-Should-Retry"] = "false"
+        return status, code, headers
+    return _extract_upstream_status_code(err), None, headers
 
 
 def _extract_error_message(body: object) -> str:
@@ -1560,19 +1722,37 @@ async def _log_startup_config() -> None:
 
 
 _CODEX_MODELS_REFRESH_SECONDS = 3600
+_CODEX_VERSION_CHECK_SECONDS = 600
 _codex_models_task: asyncio.Task | None = None
 
 
 async def _refresh_codex_models_loop() -> None:
-    """Keep the Codex model list current so new models are used without a gateway release."""
+    """Keep the Codex client version and model list current, so new models are used
+    without a gateway release (and a CLI upgrade is noticed without a restart)."""
+    last_models_refresh = 0.0
     while True:
-        await refresh_codex_models(
-            codex_cli_home=settings.codex_cli_home,
-            base_url=settings.codex_responses_base_url,
-            version=settings.codex_responses_version,
-            user_agent=settings.codex_responses_user_agent,
-        )
-        await asyncio.sleep(_CODEX_MODELS_REFRESH_SECONDS)
+        version_changed = False
+        if not settings.codex_version_override:
+            try:
+                old, new = await asyncio.to_thread(refresh_codex_version)
+                version_changed = bool(old) and old != new
+                if version_changed:
+                    logger.info("[codex-models] client version %s -> %s", old, new)
+            except Exception as e:
+                logger.warning("[codex-models] version check failed: %s", e)
+        models: list[str] = []
+        if version_changed or time.monotonic() - last_models_refresh >= _CODEX_MODELS_REFRESH_SECONDS:
+            models = await refresh_codex_models(
+                codex_cli_home=settings.codex_cli_home,
+                base_url=settings.codex_responses_base_url,
+                version=settings.codex_responses_version,
+                user_agent=settings.codex_responses_user_agent,
+            )
+            if models:
+                last_models_refresh = time.monotonic()
+        # A failed refresh (e.g. launchd started us before the network was up) is retried
+        # within a minute instead of leaving the fallback list in place for an hour.
+        await asyncio.sleep(_CODEX_VERSION_CHECK_SECONDS if last_models_refresh else 60)
 
 
 @app.on_event("startup")
@@ -1610,7 +1790,13 @@ async def index():
 
 @app.get("/healthz")
 async def healthz():
-    return {"ok": True}
+    # Unauthenticated: only what's needed to tell which build is serving.
+    return {
+        "ok": True,
+        "version": _GATEWAY_VERSION,
+        "git_sha": _GATEWAY_GIT_SHA,
+        "codex_client_version": settings.codex_responses_version,
+    }
 
 
 @app.get("/v1/models")
@@ -1883,7 +2069,7 @@ async def responses(
                     try:
                         native_response = await _run_native_responses_once()
                     except Exception as e:
-                        if "codex responses failed: 401" in str(e) or "codex responses failed: 403" in str(e):
+                        if _is_codex_auth_error(e):
                             await maybe_refresh_codex_auth(
                                 codex_cli_home=settings.codex_cli_home,
                                 timeout_seconds=min(settings.timeout_seconds, 30),
@@ -1894,8 +2080,10 @@ async def responses(
             except Exception as e:
                 _active_requests -= 1
                 _request_stats.record_failure()
-                _print_error_panel(resp_id, str(e), status_code=502)
-                return _openai_error(str(e), status_code=502)
+                status, error_code, error_headers = _error_meta(e)
+                status = status or 502
+                _print_error_panel(resp_id, str(e), status_code=status)
+                return _openai_error(str(e), status_code=status, code=error_code, headers=error_headers)
 
             if "object" not in native_response:
                 native_response["object"] = "response"
@@ -1957,6 +2145,8 @@ async def anthropic_messages(
         return _anthropic_error("Missing messages for messages request", status_code=422)
 
     chat_req = anthropic_messages_to_chat_request(req)
+    # Anthropic streams carry usage in message_delta; ask the chat stream for it.
+    request.state.gateway_include_usage = True
     result = await chat_completions(chat_req, request, authorization)
 
     if isinstance(result, JSONResponse):
@@ -1965,7 +2155,14 @@ async def anthropic_messages(
                 body = json.loads(result.body.decode("utf-8"))
             except Exception:
                 body = result.body.decode("utf-8", errors="ignore")
-            return _anthropic_error(_extract_error_message(body), status_code=result.status_code)
+            passthrough = {
+                k: v
+                for k, v in result.headers.items()
+                if k.lower() in {"retry-after", "x-should-retry", "x-gateway-model-fallback"} or k.lower().startswith("x-codex-")
+            }
+            return _anthropic_error(
+                _extract_error_message(body), status_code=result.status_code, headers=passthrough
+            )
 
         try:
             body = json.loads(result.body.decode("utf-8"))
@@ -1981,7 +2178,11 @@ async def anthropic_messages(
 
     if isinstance(result, StreamingResponse):
         async def anthropic_sse_gen():
-            async for event in openai_stream_to_anthropic_events(result.body_iterator, model=req.model):
+            async for event in openai_stream_to_anthropic_events(
+                result.body_iterator,
+                model=req.model,
+                input_tokens_estimate=estimate_anthropic_input_tokens(req),
+            ):
                 yield event
 
         stream_headers = dict(result.headers)
@@ -2410,28 +2611,34 @@ async def chat_completions(
                             )
                             return await collect_codex_text_and_usage_from_events(events)
 
-                        try:
-                            result = await _run_codex_once(codex_model)
-                        except Exception as e:
-                            # If Codex backend auth expired, refresh and retry once before model fallback.
-                            if use_codex_backend and ("codex responses failed: 401" in str(e) or "codex responses failed: 403" in str(e)):
-                                await maybe_refresh_codex_auth(
-                                    codex_cli_home=settings.codex_cli_home,
-                                    timeout_seconds=min(settings.timeout_seconds, 30),
-                                )
-                                result = await _run_codex_once(codex_model)
-                            else:
-                                fallback_model = settings.default_model
-                                if codex_model != fallback_model and _looks_like_unsupported_model_error(str(e)):
-                                    logger.warning(
-                                        "[%s] codex model unsupported: %s -> fallback=%s",
-                                        resp_id,
-                                        codex_model,
-                                        fallback_model,
+                        tried_models: set[str] = {codex_model}
+                        auth_retried = False
+                        attempt_model = codex_model
+                        while True:
+                            try:
+                                result = await _run_codex_once(attempt_model)
+                                break
+                            except Exception as e:
+                                # If Codex backend auth expired, refresh and retry once.
+                                if use_codex_backend and not auth_retried and _is_codex_auth_error(e):
+                                    auth_retried = True
+                                    await maybe_refresh_codex_auth(
+                                        codex_cli_home=settings.codex_cli_home,
+                                        timeout_seconds=min(settings.timeout_seconds, 30),
                                     )
-                                    result = await _run_codex_once(fallback_model)
-                                else:
-                                    raise
+                                    continue
+                                if _looks_like_unsupported_model_error(str(e)):
+                                    next_model = await _next_codex_model_after_unsupported(
+                                        resp_id, attempt_model, tried_models
+                                    )
+                                    if next_model:
+                                        attempt_model = next_model
+                                        continue
+                                raise
+                        if attempt_model != codex_model:
+                            # Say which model actually answered.
+                            codex_response_headers["X-Gateway-Model-Fallback"] = f"{codex_model} -> {attempt_model}"
+                            requested_model = attempt_model
                         text = result.text
                         usage = result.usage
                         tool_calls = getattr(result, "tool_calls", None)
@@ -2648,11 +2855,120 @@ async def chat_completions(
                 return JSONResponse(content=response, headers=codex_response_headers)
             return response
 
+        async def _start_codex_backend_events(codex_model: str):
+            """Open the Codex backend stream and read its first event, so HTTP errors
+            (429 / 401 / unsupported model) surface before we answer the client with 200."""
+            auth = load_codex_auth(codex_cli_home=settings.codex_cli_home)
+            token = auth.api_key or auth.access_token
+            if not token:
+                # Best-effort refresh (e.g. first-time login) before failing.
+                await maybe_refresh_codex_auth(
+                    codex_cli_home=settings.codex_cli_home,
+                    timeout_seconds=min(settings.timeout_seconds, 30),
+                )
+                auth = load_codex_auth(codex_cli_home=settings.codex_cli_home)
+                token = auth.api_key or auth.access_token
+            if not token:
+                raise RuntimeError("Missing Codex auth token (run `codex login` to create ~/.codex/auth.json).")
+            headers = build_codex_headers(
+                token=token,
+                account_id=auth.account_id,
+                session_id=codex_session_id,
+                version=settings.codex_responses_version,
+                user_agent=settings.codex_responses_user_agent,
+            )
+            backend_req = req.model_copy(
+                update={
+                    "model": codex_model,
+                    "messages": _maybe_inject_automation_guard_messages(req.messages),
+                }
+            )
+            payload = convert_chat_completions_to_codex_responses(
+                backend_req,
+                model_name=codex_model,
+                force_stream=True,
+                reasoning_effort_override=("high" if reasoning_effort == "xhigh" else reasoning_effort),
+                allow_tools=settings.codex_allow_tools,
+                enable_search=settings.enable_search,
+                enable_image_gen=settings.enable_image_gen,
+            )
+
+            def _capture_headers(h: dict[str, str]) -> None:
+                codex_response_headers.update(extract_codex_usage_headers(h))
+
+            upstream = iter_codex_responses_events(
+                base_url=settings.codex_responses_base_url,
+                headers=headers,
+                payload=payload,
+                timeout_seconds=settings.timeout_seconds,
+                event_callback=_evt_log if settings.log_events else None,
+                response_headers_cb=_capture_headers,
+            )
+            it = upstream.__aiter__()
+            first_evt: dict | None
+            try:
+                first_evt = await it.__anext__()
+            except StopAsyncIteration:
+                first_evt = None
+            except BaseException:
+                with suppress(Exception):
+                    await it.aclose()
+                raise
+
+            async def _chained():
+                try:
+                    if first_evt is not None:
+                        yield first_evt
+                        async for e in it:
+                            yield e
+                finally:
+                    with suppress(Exception):
+                        await it.aclose()
+
+            return _chained()
+
+        async def _open_codex_backend_stream(first_model: str):
+            tried: set[str] = {first_model}
+            auth_retried = False
+            model = first_model
+            while True:
+                try:
+                    return model, await _start_codex_backend_events(model)
+                except Exception as e:
+                    if not auth_retried and _is_codex_auth_error(e):
+                        auth_retried = True
+                        await maybe_refresh_codex_auth(
+                            codex_cli_home=settings.codex_cli_home,
+                            timeout_seconds=min(settings.timeout_seconds, 30),
+                        )
+                        continue
+                    if _looks_like_unsupported_model_error(str(e)):
+                        next_model = await _next_codex_model_after_unsupported(resp_id, model, tried)
+                        if next_model:
+                            model = next_model
+                            continue
+                    raise
+
+        prefetched_events = None
+        prefetched_model: str | None = None
+        if provider == "codex" and use_codex_backend:
+            stream_first_model = provider_model or settings.default_model
+            prefetched_model, prefetched_events = await _open_codex_backend_stream(stream_first_model)
+            if prefetched_model != stream_first_model:
+                codex_response_headers["X-Gateway-Model-Fallback"] = f"{stream_first_model} -> {prefetched_model}"
+                requested_model = prefetched_model
+
+        include_usage = _wants_stream_usage(req, request)
+
         async def sse_gen():
             global _active_requests
             assembled_text = ""
             stream_usage: dict[str, object] | None = None
             stream_tool_calls: list[dict[str, object]] | None = None
+            stream_failed = False
+            stream_finish_reason: str | None = None
+            stream_completed = False
+            stream_tool_items: dict[str, dict] = {}
             try:
                 async with sem:
                     # initial role chunk
@@ -2666,11 +2982,14 @@ async def chat_completions(
                     yield f"data: {json.dumps(first, ensure_ascii=False)}\n\n"
                     keepalive = max(settings.sse_keepalive_seconds, 0)
                     attempt_models: list[str | None]
-                    if provider == "codex":
+                    if provider == "codex" and use_codex_backend:
+                        # Model recovery already happened when the stream was opened.
+                        attempt_models = [prefetched_model]
+                    elif provider == "codex":
                         first_model = provider_model or settings.default_model
                         fallback_model = settings.default_model
                         attempt_models = [first_model]
-                        if first_model != fallback_model:
+                        if settings.codex_model_fallback and first_model != fallback_model:
                             attempt_models.append(fallback_model)
                     else:
                         attempt_models = [provider_model]
@@ -2679,51 +2998,7 @@ async def chat_completions(
                         if provider == "codex":
                             codex_model = attempt_model or settings.default_model
                             if use_codex_backend:
-                                auth = load_codex_auth(codex_cli_home=settings.codex_cli_home)
-                                token = auth.api_key or auth.access_token
-                                if not token:
-                                    # Best-effort refresh (e.g. first-time login) before failing.
-                                    await maybe_refresh_codex_auth(
-                                        codex_cli_home=settings.codex_cli_home,
-                                        timeout_seconds=min(settings.timeout_seconds, 30),
-                                    )
-                                    auth = load_codex_auth(codex_cli_home=settings.codex_cli_home)
-                                    token = auth.api_key or auth.access_token
-                                if not token:
-                                    raise RuntimeError(
-                                        "Missing Codex auth token (run `codex login` to create ~/.codex/auth.json)."
-                                    )
-                                headers = build_codex_headers(
-                                    token=token,
-                                    account_id=auth.account_id,
-                                    session_id=codex_session_id,
-                                    version=settings.codex_responses_version,
-                                    user_agent=settings.codex_responses_user_agent,
-                                )
-                                backend_req = req.model_copy(
-                                    update={
-                                        "model": codex_model,
-                                        "messages": _maybe_inject_automation_guard_messages(req.messages),
-                                    }
-                                )
-                                payload = convert_chat_completions_to_codex_responses(
-                                    backend_req,
-                                    model_name=codex_model,
-                                    force_stream=True,
-                                    reasoning_effort_override=(
-                                        "high" if reasoning_effort == "xhigh" else reasoning_effort
-                                    ),
-                                    allow_tools=settings.codex_allow_tools,
-                                    enable_search=settings.enable_search,
-                                    enable_image_gen=settings.enable_image_gen,
-                                )
-                                events = iter_codex_responses_events(
-                                    base_url=settings.codex_responses_base_url,
-                                    headers=headers,
-                                    payload=payload,
-                                    timeout_seconds=settings.timeout_seconds,
-                                    event_callback=_evt_log if settings.log_events else None,
-                                )
+                                events = prefetched_events
                             else:
                                 events = iter_codex_events(
                                     prompt=prompt,
@@ -2873,7 +3148,7 @@ async def chat_completions(
                                     async for evt in events:
                                         await queue.put(evt)
                             except Exception as e:
-                                await queue.put({"_gateway_error": str(e)})
+                                await queue.put({"_gateway_error": str(e), "_gateway_exc": e})
                             finally:
                                 await queue.put(None)
 
@@ -2914,25 +3189,23 @@ async def chat_completions(
                                         break
 
                                     if msg:
-                                        status = _extract_upstream_status_code(msg) or 500
-                                        logger.error(
-                                            "[%s] stream error status=%d %s",
-                                            resp_id,
-                                            status,
-                                            _truncate_for_log(msg),
+                                        exc = evt.get("_gateway_exc")
+                                        status, code, _ = (
+                                            _error_meta(exc) if isinstance(exc, BaseException) else (None, None, {})
                                         )
-                                        _print_error_panel(resp_id, msg, status)
-                                        chunk = {
-                                            "id": resp_id,
-                                            "object": "chat.completion.chunk",
-                                            "created": created,
-                                            "model": requested_model,
-                                            "choices": [
-                                                {"index": 0, "delta": {"content": msg}, "finish_reason": None}
-                                            ],
-                                        }
-                                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                                        status = status or _extract_upstream_status_code(RuntimeError(msg)) or 500
+                                        stream_failed = True
+                                        yield _stream_error_event(resp_id, msg, status, code)
                                     break
+
+                                if provider == "codex" and use_codex_backend and isinstance(evt, dict):
+                                    stream_err = codex_stream_error_from_event(evt)
+                                    if stream_err is not None:
+                                        stream_failed = True
+                                        yield _stream_error_event(
+                                            resp_id, str(stream_err), stream_err.status_code, stream_err.error_code
+                                        )
+                                        break
 
                                 delta = ""
                                 if provider == "codex":
@@ -2949,7 +3222,21 @@ async def chat_completions(
                                             and isinstance(evt.get("text"), str)
                                         ):
                                             delta = _maybe_strip_answer_tags(evt["text"])
-                                        if evt.get("type") == "response.completed":
+                                        if evt.get("type") == "response.output_item.done" and isinstance(
+                                            evt.get("item"), dict
+                                        ):
+                                            for call in extract_codex_tool_calls({"output": [evt["item"]]}):
+                                                stream_tool_items[call["id"]] = call
+                                        if evt.get("type") == "response.incomplete":
+                                            resp = evt.get("response") or {}
+                                            details = resp.get("incomplete_details") if isinstance(resp, dict) else None
+                                            reason = details.get("reason") if isinstance(details, dict) else None
+                                            stream_finish_reason = (
+                                                "content_filter" if reason == "content_filter" else "length"
+                                            )
+                                            stream_completed = True
+                                        if evt.get("type") in {"response.completed", "response.incomplete"}:
+                                            stream_completed = True
                                             resp = evt.get("response") or {}
                                             u = resp.get("usage") if isinstance(resp, dict) else None
                                             if isinstance(u, dict):
@@ -2970,6 +3257,9 @@ async def chat_completions(
                                                 parsed_calls = extract_codex_tool_calls(resp)
                                                 if parsed_calls:
                                                     stream_tool_calls = parsed_calls
+                                                elif stream_tool_items:
+                                                    # Completion events can omit items already sent as done.
+                                                    stream_tool_calls = list(stream_tool_items.values())
                                             break
                                     else:
                                         if evt.get("type") == "item.completed":
@@ -3024,6 +3314,18 @@ async def chat_completions(
                             continue
                         break
 
+                    if not stream_failed and provider == "codex" and use_codex_backend and not stream_completed:
+                        if await request.is_disconnected():
+                            return
+                        stream_failed = True
+                        yield _stream_error_event(
+                            resp_id, "codex responses stream ended before completion", 502, "upstream_incomplete"
+                        )
+                    if stream_failed:
+                        # The error event ends the stream; no finish chunk, so clients don't
+                        # mistake a failed reply for a complete one.
+                        return
+
                     end = {
                         "id": resp_id,
                         "object": "chat.completion.chunk",
@@ -3033,7 +3335,9 @@ async def chat_completions(
                             {
                                 "index": 0,
                                 "delta": {},
-                                "finish_reason": "tool_calls" if stream_tool_calls else "stop",
+                                "finish_reason": "tool_calls"
+                                if stream_tool_calls
+                                else (stream_finish_reason or "stop"),
                             }
                         ],
                     }
@@ -3047,6 +3351,16 @@ async def chat_completions(
                         }
                         yield f"data: {json.dumps(tool_chunk, ensure_ascii=False)}\n\n"
                     yield f"data: {json.dumps(end, ensure_ascii=False)}\n\n"
+                    if include_usage and stream_usage is not None:
+                        usage_chunk = {
+                            "id": resp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": requested_model,
+                            "choices": [],
+                            "usage": stream_usage,
+                        }
+                        yield f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
                     yield "data: [DONE]\n\n"
             finally:
                 if tmpdir is not None:
@@ -3058,7 +3372,10 @@ async def chat_completions(
                 
                 # Record stats and decrement active count
                 _active_requests -= 1
-                _request_stats.record_success(duration_ms, stream_usage)
+                if stream_failed:
+                    _request_stats.record_failure()
+                else:
+                    _request_stats.record_success(duration_ms, stream_usage)
                 _maybe_print_stats()
 
                 suppress_final = settings.log_stream_inline and settings.log_stream_inline_suppress_final
@@ -3111,7 +3428,7 @@ async def chat_completions(
         _request_stats.record_failure()
         raise
     except Exception as e:
-        upstream = _extract_upstream_status_code(e)
+        upstream, error_code, error_headers = _error_meta(e)
         status = upstream or (400 if isinstance(e, RequestInputError) else 500)
         error_msg = str(e)
         logger.error("[%s] error status=%d %s", resp_id, status, _truncate_for_log(error_msg))
@@ -3120,4 +3437,4 @@ async def chat_completions(
         _pending_questions.pop(resp_id, None)  # Clean up
         _request_stats.record_failure()
         _print_error_panel(resp_id, error_msg, status)
-        return _openai_error(error_msg, status_code=status)
+        return _openai_error(error_msg, status_code=status, code=error_code, headers=error_headers)

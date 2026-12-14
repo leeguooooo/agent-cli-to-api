@@ -200,5 +200,26 @@ class AnthropicRouteTests(unittest.TestCase):
         self.assertEqual(body["error"]["message"], "bad request")
 
 
+
+class TokenEstimateTests(unittest.TestCase):
+    def test_image_bytes_are_not_counted_as_text(self) -> None:
+        big = "A" * 1_000_000
+        req = AnthropicCountTokensRequest(
+            model="claude-x",
+            messages=[
+                AnthropicMessage(
+                    role="user",
+                    content=[
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": big}},
+                        {"type": "text", "text": "what is this?"},
+                    ],
+                )
+            ],
+        )
+        n = estimate_anthropic_input_tokens(req)
+        self.assertLess(n, 5000)
+        self.assertGreater(n, 1000)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -123,14 +123,22 @@ cat >>"$PLIST_PATH" <<EOF
     <key>StandardErrorPath</key><string>${LOG_DIR}/${LABEL}.err.log</string>
 EOF
 
-if [[ -n "$TOKEN" ]]; then
-	cat >>"$PLIST_PATH" <<EOF
+# launchd gives services a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin). Put the places
+# the Codex/Claude/Gemini installers use first so the gateway finds those CLIs.
+SERVICE_PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+cat >>"$PLIST_PATH" <<EOF
     <key>EnvironmentVariables</key>
     <dict>
+      <key>PATH</key><string>${SERVICE_PATH}</string>
+EOF
+if [[ -n "$TOKEN" ]]; then
+	cat >>"$PLIST_PATH" <<EOF
       <key>CODEX_GATEWAY_TOKEN</key><string>${TOKEN}</string>
-    </dict>
 EOF
 fi
+cat >>"$PLIST_PATH" <<EOF
+    </dict>
+EOF
 
 cat >>"$PLIST_PATH" <<EOF
   </dict>

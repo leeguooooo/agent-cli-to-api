@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Literal
@@ -347,13 +348,51 @@ def openai_chat_completion_to_anthropic_message(chat: dict[str, Any]) -> dict[st
     }
 
 
-def estimate_anthropic_input_tokens(req: AnthropicCountTokensRequest) -> int:
+# A rough per-image cost; base64 bytes are not tokens.
+_IMAGE_TOKEN_ESTIMATE = 1600
+_BINARY_BLOCK_TYPES = {"image", "document", "input_image", "image_url"}
+
+
+def _strip_binary(obj: Any) -> tuple[Any, int]:
+    """Drop inline base64 payloads (images, documents) and count them separately."""
+    if isinstance(obj, dict):
+        images = 0
+        if obj.get("type") in _BINARY_BLOCK_TYPES:
+            images += 1
+            obj = {k: v for k, v in obj.items() if k not in {"source", "image_url", "data", "file_data"}}
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if isinstance(v, str) and v.startswith("data:") and ";base64," in v[:100]:
+                images += 1
+                continue
+            out[k], n = _strip_binary(v)
+            images += n
+        return out, images
+    if isinstance(obj, list):
+        items: list[Any] = []
+        images = 0
+        for v in obj:
+            item, n = _strip_binary(v)
+            items.append(item)
+            images += n
+        return items, images
+    return obj, 0
+
+
+def estimate_anthropic_input_tokens(req: BaseModel) -> int:
     payload = req.model_dump(exclude_none=True, mode="json")
+    payload.pop("model", None)
+    payload.pop("stream", None)
+    payload, images = _strip_binary(payload)
     serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return max(1, math.ceil(len(serialized) / 4))
+    return max(1, math.ceil(len(serialized) / 4) + images * _IMAGE_TOKEN_ESTIMATE)
 
 
-async def _iter_openai_sse_data(chunks: AsyncIterator[bytes | str]) -> AsyncIterator[str]:
+_KEEPALIVE = object()
+
+
+async def _iter_openai_sse_data(chunks: AsyncIterator[bytes | str]) -> AsyncIterator[Any]:
+    """Yield the data of each SSE event; a comment-only event (": ping") yields _KEEPALIVE."""
     buffer = ""
     async for chunk in chunks:
         if isinstance(chunk, bytes):
@@ -370,6 +409,8 @@ async def _iter_openai_sse_data(chunks: AsyncIterator[bytes | str]) -> AsyncIter
             ]
             if data_lines:
                 yield "\n".join(data_lines)
+            elif raw_event.strip().startswith(":"):
+                yield _KEEPALIVE
 
     if buffer.strip():
         data_lines = [
@@ -385,15 +426,43 @@ def _anthropic_sse_event(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+_ANTHROPIC_STREAM_ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "request_too_large",
+    429: "rate_limit_error",
+    529: "overloaded_error",
+}
+
+
+def _openai_usage_to_anthropic(usage: dict[str, Any]) -> dict[str, int]:
+    prompt = int(usage.get("prompt_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or 0)
+    details = usage.get("prompt_tokens_details")
+    cached = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+    # Anthropic counts cache reads separately from input_tokens.
+    return {
+        "input_tokens": max(0, prompt - cached),
+        "output_tokens": completion,
+        "cache_read_input_tokens": cached,
+        "cache_creation_input_tokens": 0,
+    }
+
+
 async def openai_stream_to_anthropic_events(
     chunks: AsyncIterator[bytes | str],
     *,
     model: str | None,
+    input_tokens_estimate: int = 0,
 ) -> AsyncIterator[str]:
     message_id = f"msg_{uuid.uuid4().hex}"
     text_block_open = False
     next_index = 0
     stop_reason = "end_turn"
+    final_usage: dict[str, int] | None = None
+    last_ping = time.monotonic()
 
     yield _anthropic_sse_event(
         "message_start",
@@ -407,12 +476,22 @@ async def openai_stream_to_anthropic_events(
                 "model": model,
                 "stop_reason": None,
                 "stop_sequence": None,
-                "usage": {"input_tokens": 0, "output_tokens": 0},
+                "usage": {"input_tokens": max(0, int(input_tokens_estimate)), "output_tokens": 1},
             },
         },
     )
 
     async for data in _iter_openai_sse_data(chunks):
+        if data is _KEEPALIVE:
+            # Anthropic clients ignore SSE comments for their idle watchdog; send a real
+            # ping at most every 30s, comments in between keep proxies happy.
+            now = time.monotonic()
+            if now - last_ping >= 30:
+                last_ping = now
+                yield _anthropic_sse_event("ping", {"type": "ping"})
+            else:
+                yield ": ping\n\n"
+            continue
         if not data or data.strip() == "[DONE]":
             continue
         try:
@@ -422,6 +501,22 @@ async def openai_stream_to_anthropic_events(
 
         if not isinstance(obj, dict):
             continue
+        err = obj.get("error")
+        if isinstance(err, dict):
+            status = err.get("status") if isinstance(err.get("status"), int) else 500
+            yield _anthropic_sse_event(
+                "error",
+                {
+                    "type": "error",
+                    "error": {
+                        "type": _ANTHROPIC_STREAM_ERROR_TYPES.get(status, "api_error"),
+                        "message": str(err.get("message") or "upstream error"),
+                    },
+                },
+            )
+            return
+        if isinstance(obj.get("usage"), dict):
+            final_usage = _openai_usage_to_anthropic(obj["usage"])
         choices = obj.get("choices") or []
         choice = choices[0] if isinstance(choices, list) and choices else {}
         if not isinstance(choice, dict):
@@ -493,7 +588,7 @@ async def openai_stream_to_anthropic_events(
         {
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-            "usage": {"output_tokens": 0},
+            "usage": final_usage or {"output_tokens": 0},
         },
     )
     yield _anthropic_sse_event("message_stop", {"type": "message_stop"})

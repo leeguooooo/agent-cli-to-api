@@ -30,6 +30,137 @@ _WEB_SEARCH_CITATION_HINT = (
 _URL_RE = re.compile(r"https?://[^\s<>()\[\]{}\"']+")
 
 
+def _parse_json_object(text: str) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _error_fields(body: dict[str, Any] | None) -> dict[str, Any]:
+    """The inner error object of an OpenAI/Codex style error body."""
+    if not isinstance(body, dict):
+        return {}
+    err = body.get("error")
+    if isinstance(err, dict):
+        return err
+    return body
+
+
+# Codex error codes that mean "do not retry soon" (the plan's allowance is used up).
+_USAGE_LIMIT_CODES = {"usage_limit_reached", "usage_not_included", "rate_limit_exceeded"}
+
+
+class UpstreamHTTPError(RuntimeError):
+    """A non-2xx reply from an upstream API, keeping its status, body and headers.
+
+    `str(e)` keeps the historical "codex responses failed: <status>: <body>" shape, which
+    other code matches on.
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        body: str = "",
+        headers: Mapping[str, str] | None = None,
+        *,
+        prefix: str = "codex responses failed",
+    ) -> None:
+        body = (body or "").strip()
+        super().__init__(f"{prefix}: {status_code}: {body}" if body else f"{prefix}: {status_code}")
+        self.status_code = int(status_code)
+        self.body = body
+        self.headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        self.json = _parse_json_object(body)
+
+    @property
+    def error_code(self) -> str | None:
+        err = _error_fields(self.json)
+        for key in ("code", "type"):
+            v = err.get(key)
+            if isinstance(v, str) and v:
+                return v
+        return None
+
+    def retry_after_seconds(self) -> int | None:
+        return retry_after_seconds(self.headers, self.json)
+
+
+class UpstreamStreamError(RuntimeError):
+    """An error the upstream reported inside a 200 event stream (response.failed, error, cut short)."""
+
+    def __init__(self, message: str, *, status_code: int = 502, code: str | None = None, body: dict | None = None):
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.error_code = code
+        self.headers: dict[str, str] = {}
+        self.json = body
+
+    def retry_after_seconds(self) -> int | None:
+        return retry_after_seconds({}, self.json)
+
+
+def retry_after_seconds(headers: Mapping[str, str], body: dict[str, Any] | None) -> int | None:
+    """Seconds until a retry makes sense, from Retry-After or Codex's resets_in_seconds / resets_at."""
+    ra = (headers or {}).get("retry-after")
+    if ra:
+        try:
+            return max(0, int(float(ra)))
+        except ValueError:
+            pass
+    err = _error_fields(body)
+    v = err.get("resets_in_seconds")
+    if isinstance(v, (int, float)) and v >= 0:
+        return int(v)
+    v = err.get("resets_at")
+    if isinstance(v, (int, float)) and v > 0:
+        return max(0, int(v - time.time()))
+    return None
+
+
+def _status_for_stream_error_code(code: str | None) -> int:
+    c = (code or "").lower()
+    if c in _USAGE_LIMIT_CODES or "rate_limit" in c or "quota" in c:
+        return 429
+    if c in {"context_length_exceeded", "invalid_prompt", "invalid_request_error", "model_not_found"}:
+        return 400
+    if c in {"server_is_overloaded", "overloaded"}:
+        return 503
+    return 502
+
+
+def codex_stream_error_from_event(evt: dict[str, Any]) -> UpstreamStreamError | None:
+    """Turn a Codex SSE event that reports a failure into an exception, else None."""
+    t = evt.get("type")
+    if t == "gateway.upstream_incomplete":
+        msg = evt.get("message")
+        return UpstreamStreamError(
+            msg if isinstance(msg, str) and msg else "codex responses stream ended before completion",
+            status_code=502,
+            code="upstream_incomplete",
+        )
+    err: dict[str, Any] | None = None
+    if t == "response.failed":
+        resp = evt.get("response")
+        if isinstance(resp, dict) and isinstance(resp.get("error"), dict):
+            err = resp["error"]
+        else:
+            err = {}
+    elif t == "error":
+        err = evt.get("error") if isinstance(evt.get("error"), dict) else evt
+    if err is None:
+        return None
+    code = err.get("code") if isinstance(err.get("code"), str) else (err.get("type") if isinstance(err.get("type"), str) else None)
+    message = err.get("message") if isinstance(err.get("message"), str) and err.get("message") else f"codex response failed ({code or 'unknown error'})"
+    return UpstreamStreamError(
+        f"codex responses failed: {message}",
+        status_code=_status_for_stream_error_code(code),
+        code=code,
+        body={"error": err},
+    )
+
+
 @dataclass(frozen=True)
 class CodexAuth:
     api_key: str | None
@@ -646,10 +777,7 @@ async def iter_codex_responses_events(
         async with client.stream("POST", url, headers=headers, json=payload, timeout=timeout_seconds) as resp:
             if resp.status_code != 200:
                 body = (await resp.aread()).decode("utf-8", errors="ignore")
-                msg = body.strip()
-                if msg:
-                    raise RuntimeError(f"codex responses failed: {resp.status_code}: {msg}")
-                raise RuntimeError(f"codex responses failed: {resp.status_code}")
+                raise UpstreamHTTPError(resp.status_code, body, dict(resp.headers))
             if response_headers_cb is not None:
                 try:
                     response_headers_cb(dict(resp.headers))
@@ -696,12 +824,16 @@ async def collect_codex_responses_text_and_usage(
     images: list[dict[str, Any]] = []
     incomplete_message: str | None = None
 
+    completed = False
     async for evt in events:
         t = evt.get("type")
-        if t == "gateway.upstream_incomplete":
-            msg = evt.get("message")
-            incomplete_message = msg if isinstance(msg, str) and msg else "codex responses stream ended before completion"
-            break
+        stream_err = codex_stream_error_from_event(evt)
+        if stream_err is not None:
+            if t == "gateway.upstream_incomplete" and (chunks or images or completed_tool_items):
+                # Keep the historical behaviour of returning what arrived before a cut.
+                incomplete_message = str(stream_err)
+                break
+            raise stream_err
         if t == "keepalive":
             continue
         if t == "response.output_text.delta" and isinstance(evt.get("delta"), str):
@@ -750,10 +882,15 @@ async def collect_codex_responses_text_and_usage(
                     # Some backend completion events omit output items already
                     # emitted as done. Publish calls only after completion.
                     tool_calls = list(completed_tool_items.values())
+            completed = True
             break
 
     if incomplete_message and not chunks and not images and not tool_calls:
-        raise RuntimeError(incomplete_message)
+        raise UpstreamStreamError(incomplete_message, status_code=502, code="upstream_incomplete")
+    if not completed and not incomplete_message and not chunks and not images and not completed_tool_items:
+        raise UpstreamStreamError(
+            "codex responses stream ended without a response", status_code=502, code="upstream_incomplete"
+        )
 
     return "".join(chunks), usage, tool_calls, images
 
@@ -764,6 +901,9 @@ async def collect_codex_responses_native_response(
     output_items: dict[int, dict[str, Any]] = {}
 
     async for evt in events:
+        stream_err = codex_stream_error_from_event(evt)
+        if stream_err is not None:
+            raise stream_err
         if evt.get("type") in {"response.output_item.added", "response.output_item.done"}:
             item = evt.get("item")
             output_index = evt.get("output_index")
@@ -778,7 +918,9 @@ async def collect_codex_responses_native_response(
                 return response
             break
 
-    raise RuntimeError("codex responses failed: missing response.completed payload")
+    raise UpstreamStreamError(
+        "codex responses failed: missing response.completed payload", status_code=502, code="upstream_incomplete"
+    )
 
 
 async def stream_codex_responses_deltas_with_keepalive(
