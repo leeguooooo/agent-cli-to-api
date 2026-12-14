@@ -341,9 +341,15 @@ def _detect_codex_cli_version() -> str:
     # an app/CLI upgrade, and the backend gates some models by this reported version.
     codex_bin = shutil.which("codex")
     if not codex_bin:
-        for candidate in ("/opt/homebrew/bin/codex", "/usr/local/bin/codex"):
-            if Path(candidate).exists():
-                codex_bin = candidate
+        # launchd starts the gateway with a minimal PATH, so also look where the
+        # installers put the CLI (`~/.local/bin` is the Codex standalone installer).
+        for candidate in (
+            Path.home() / ".local" / "bin" / "codex",
+            Path("/opt/homebrew/bin/codex"),
+            Path("/usr/local/bin/codex"),
+        ):
+            if candidate.exists():
+                codex_bin = str(candidate)
                 break
     if codex_bin:
         try:
