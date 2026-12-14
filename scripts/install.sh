@@ -29,8 +29,10 @@ is_falsey() {
 }
 
 latest_release_ref() {
-	curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null \
-		| sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+	# The /releases/latest redirect needs no API quota (the API allows 60 calls/hour).
+	curl -fsSI --max-time 20 "https://github.com/${REPO_SLUG}/releases/latest" 2>/dev/null \
+		| tr -d '\r' \
+		| sed -n 's|^[Ll]ocation:.*/releases/tag/\([^/[:space:]]*\)$|\1|p' \
 		| sed -n '1p'
 }
 
@@ -64,7 +66,10 @@ checkout_repo() {
 		REF="$(latest_release_ref || true)"
 	fi
 	if [ -z "$REF" ]; then
-		REF="main"
+		# Never switch to unreleased main behind the user's back.
+		echo "Could not determine the latest release of $REPO_SLUG." >&2
+		echo "Retry later, or set AGENT_CLI_TO_API_REF (a tag, or main) explicitly." >&2
+		exit 1
 	fi
 
 	if [ -d "$INSTALL_DIR/.git" ]; then
@@ -138,6 +143,9 @@ install_gateway() {
 			exit 1
 		fi
 		./scripts/install_launchd.sh --provider "$PROVIDER" --host "$HOST" --port "$PORT" --env-file "$ENV_FILE"
+		if is_truthy "${INSTALL_AUTOUPDATE:-0}"; then
+			./scripts/install_autoupdate.sh --port "$PORT"
+		fi
 	fi
 }
 
@@ -156,6 +164,9 @@ Run:
 
 Install or update the macOS launchd service:
   curl -fsSL https://github.com/${REPO_SLUG}/releases/latest/download/install.sh | INSTALL_LAUNCHD=1 sh
+
+Also keep it on the newest release automatically:
+  curl -fsSL https://github.com/${REPO_SLUG}/releases/latest/download/install.sh | INSTALL_LAUNCHD=1 INSTALL_AUTOUPDATE=1 sh
 
 EOF
 }

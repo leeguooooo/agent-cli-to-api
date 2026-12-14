@@ -129,7 +129,8 @@ maybe_update_codex_cli() {
 	mkdir -p "$cache_dir"
 	required="${CODEX_AUTO_UPDATE_REQUIRED:-$(env_file_value CODEX_AUTO_UPDATE_REQUIRED)}"
 	echo "Checking Codex CLI update before gateway startup..."
-	if curl -fsSL https://chatgpt.com/codex/install.sh | sh; then
+	# Bounded: a hung download must not keep the gateway from binding its port.
+	if curl -fsSL --connect-timeout 10 --max-time 60 https://chatgpt.com/codex/install.sh | sh; then
 		touch "$stamp"
 		return 0
 	fi

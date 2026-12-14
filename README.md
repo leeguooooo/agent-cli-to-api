@@ -59,6 +59,23 @@ curl -fsSL https://github.com/leeguooooo/agent-cli-to-api/releases/latest/downlo
 
 The installer defaults to `~/.agent-cli-to-api`, installs/updates `uv`, installs/updates Codex CLI for the Codex provider, creates `.env`, and uses the latest GitHub release. Set `AGENT_CLI_TO_API_REF=main` to install unreleased `main`.
 
+Keep a launchd install on the newest release automatically (macOS):
+
+```bash
+curl -fsSL https://github.com/leeguooooo/agent-cli-to-api/releases/latest/download/install.sh | INSTALL_LAUNCHD=1 INSTALL_AUTOUPDATE=1 sh
+# or, in an existing checkout:
+scripts/install_autoupdate.sh --port 8000          # --interval 3600 by default
+```
+
+Every hour the job checks GitHub's latest release. It only moves forward to a newer
+release tag (never to unreleased `main`, never backwards), skips a checkout with local
+changes, waits until the gateway has no request in flight, then fast-forwards, runs
+`uv sync --frozen` and restarts the service. If `/healthz` doesn't report the new
+version within 90 seconds it rolls back to the previous commit and remembers the tag in
+`~/.cache/agent-cli-to-api/autoupdate-bad-versions`. Log:
+`~/Library/Logs/com.codex-api.gateway.autoupdate.log`. Dry run:
+`.venv/bin/python -m codex_gateway.autoupdate --dry-run`.
+
 ### Option B: uv
 
 ```bash

@@ -1815,6 +1815,8 @@ async def healthz():
         "version": _GATEWAY_VERSION,
         "git_sha": _GATEWAY_GIT_SHA,
         "codex_client_version": settings.codex_responses_version,
+        # Lets the auto-updater restart only when nothing is in flight.
+        "active_requests": _active_requests,
     }
 
 
