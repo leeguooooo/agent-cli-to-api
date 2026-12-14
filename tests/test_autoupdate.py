@@ -105,6 +105,17 @@ class AutoUpdateTests(unittest.TestCase):
         self.assertEqual(self.run_it(gw, "v0.2.8"), "known-bad")
         self.assertEqual(gw.restarts, 2)
 
+    def test_failed_sync_is_rolled_back_but_not_blacklisted(self) -> None:
+        commit_version(self.origin, "0.2.8")
+        gw = FakeGateway(self.repo)
+        results = iter([False, True])
+        gw.sync = lambda repo: next(results)
+        self.assertEqual(self.run_it(gw, "v0.2.8"), "rolled-back")
+        self.assertEqual(autoupdate.checkout_version(self.repo), "0.2.7")
+        self.assertFalse((self.state / "autoupdate-bad-versions").exists())
+        gw.sync = lambda repo: True
+        self.assertEqual(self.run_it(gw, "v0.2.8"), "updated")
+
     def test_waits_for_idle_before_restarting(self) -> None:
         commit_version(self.origin, "0.2.8")
         gw = FakeGateway(self.repo, active=[2, 1, 0, 0, 0])

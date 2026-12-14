@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 import uuid
@@ -372,9 +373,11 @@ async def load_fresh_codex_auth(*, codex_cli_home: str | None, timeout_seconds: 
     if codex_access_token_expiring(auth):
         try:
             auth = await maybe_refresh_codex_auth(codex_cli_home=codex_cli_home, timeout_seconds=timeout_seconds)
-        except UpstreamHTTPError:
-            # Let the request run; the backend's 401 then reports the sign-in problem.
-            pass
+        except Exception as e:
+            # The token is still valid for a few minutes: a failed early refresh (network,
+            # 5xx, or a sign-in problem the backend will report as 401) must not fail the
+            # request. The next request tries again.
+            logging.getLogger("uvicorn.error").warning("codex auth: early refresh failed, using the current token: %s", e)
     return auth
 
 

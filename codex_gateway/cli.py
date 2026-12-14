@@ -217,8 +217,8 @@ def main(argv: list[str] | None = None) -> None:
         reload=args.reload,
         log_level=args.log_level,
         log_config=_rich_log_config(args.log_level),
-        # On SIGTERM (launchd restart) let in-flight requests finish.
-        timeout_graceful_shutdown=30,
+        # On SIGTERM let in-flight requests finish; under launchd's default 20s exit timeout.
+        timeout_graceful_shutdown=15,
     )
 
 

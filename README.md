@@ -71,8 +71,10 @@ Every hour the job checks GitHub's latest release. It only moves forward to a ne
 release tag (never to unreleased `main`, never backwards), skips a checkout with local
 changes, waits until the gateway has no request in flight, then fast-forwards, runs
 `uv sync --frozen` and restarts the service. If `/healthz` doesn't report the new
-version within 90 seconds it rolls back to the previous commit and remembers the tag in
-`~/.cache/agent-cli-to-api/autoupdate-bad-versions`. Log:
+version within 90 seconds it rolls back to the previous commit; if the old version then
+comes back healthy, the tag is remembered in
+`~/.cache/agent-cli-to-api/autoupdate-bad-versions` and not retried (a failed `uv sync`
+or restart is retried next run). Log:
 `~/Library/Logs/com.codex-api.gateway.autoupdate.log`. Dry run:
 `.venv/bin/python -m codex_gateway.autoupdate --dry-run`.
 

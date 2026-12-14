@@ -227,22 +227,36 @@ def run_update(
         git(repo, "checkout", "--quiet", "--detach", target)
 
     new_version = checkout_version(repo) or tag.lstrip("v")
-    if hooks.sync(repo) and hooks.restart() and wait_for_version(hooks, new_version):
+    synced = hooks.sync(repo)
+    restarted = synced and hooks.restart()
+    if restarted and wait_for_version(hooks, new_version):
         log(f"updated to {tag}; /healthz reports {new_version}")
         return "updated"
 
-    log(f"{tag} did not come up healthy; rolling back to {old[:7]}")
+    if not synced:
+        log(f"dependency sync for {tag} failed; rolling back to {old[:7]}")
+    elif not restarted:
+        log(f"restarting the service on {tag} failed; rolling back to {old[:7]}")
+    else:
+        log(f"{tag} did not come up healthy; rolling back to {old[:7]}")
     if branch != "HEAD":
         git(repo, "reset", "--hard", "--quiet", old)
     else:
         git(repo, "checkout", "--quiet", "--detach", old)
     hooks.sync(repo)
     hooks.restart()
-    state_dir.mkdir(parents=True, exist_ok=True)
-    with open(bad_file, "a") as fh:
-        fh.write(tag + "\n")
     ok = wait_for_version(hooks, current)
-    log("rolled back; gateway healthy" if ok else "rolled back, but the gateway is still not healthy")
+    # Only blame the release when everything else worked and the old version came back
+    # fine; sync / restart / machine problems are retried on the next run.
+    if restarted and ok:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with open(bad_file, "a") as fh:
+            fh.write(tag + "\n")
+        log(f"rolled back; gateway healthy; {tag} recorded as bad")
+    elif ok:
+        log("rolled back; gateway healthy; will retry next run")
+    else:
+        log("rolled back, but the gateway is still not healthy; will retry next run")
     return "rolled-back"
 
 

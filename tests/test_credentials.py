@@ -116,6 +116,23 @@ class CodexRefreshTests(unittest.TestCase):
         self.assertEqual(self.calls, ["rt-1"])
         self.assertEqual(auth.access_token, "access-2")
 
+    def test_failed_early_refresh_keeps_the_current_token(self) -> None:
+        data = self.read()
+        token = _jwt(time.time() + 60)
+        data["tokens"]["access_token"] = token
+        self.write(data)
+        with self.fake_refresh(error=httpx.ConnectTimeout("timed out")):
+            auth = asyncio.run(codex_responses.load_fresh_codex_auth(codex_cli_home=self.home, timeout_seconds=5))
+        self.assertEqual(auth.access_token, token)
+
+        async def boom(**kw):
+            raise httpx.ReadTimeout("slow")
+
+        with mock.patch.object(codex_responses, "maybe_refresh_codex_auth", boom):
+            auth = asyncio.run(codex_responses.load_fresh_codex_auth(codex_cli_home=self.home, timeout_seconds=5))
+        self.assertEqual(auth.access_token, token)
+        self.assertEqual(self.read()["tokens"]["refresh_token"], "rt-1")
+
     def test_fresh_access_token_is_left_alone(self) -> None:
         data = self.read()
         data["tokens"]["access_token"] = _jwt(time.time() + 3600)
