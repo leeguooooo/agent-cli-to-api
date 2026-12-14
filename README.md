@@ -172,6 +172,11 @@ Use `CODEX_PROVIDER=auto` and select providers per-request by prefixing `model`:
   OpenAI `{"error": ...}` event (Anthropic `event: error` on `/v1/messages`) with no
   finish chunk, never as assistant text.
 - `GET /healthz` returns the gateway version, git commit and the Codex client version.
+- Token refreshes (Codex `auth.json`, Claude OAuth creds) are serialized in-process and
+  across processes (`<file>.lock`), skipped when another refresh already replaced the
+  token, finished even if the client hangs up, and written atomically (0600) keeping
+  every other field. The Codex access token is refreshed ahead of expiry. A refresh token
+  the server no longer accepts returns 401 `signin_required` (run `codex login`).
 - Web search is enabled by default for the Codex backend API (`CODEX_ENABLE_SEARCH=1`).
   The gateway adds the native Responses `web_search` tool to Codex `/responses`
   requests.

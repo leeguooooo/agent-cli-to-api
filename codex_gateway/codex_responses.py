@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .credstore import CredentialFileUnreadable, credential_lock, read_json_object, run_shielded, secure_write_json
 from .openai_compat import ChatCompletionRequest, ChatMessage
 
 _OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -250,58 +251,131 @@ async def warmup_codex_auth(*, codex_cli_home: str | None) -> dict[str, str | No
         return {"status": "no_token", "has_token": "false"}
 
 
+def _jwt_exp(token: str | None) -> int | None:
+    """The `exp` claim of a JWT access token (no signature check; only for scheduling)."""
+    if not token or token.count(".") < 2:
+        return None
+    try:
+        import base64
+
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode()).decode("utf-8"))
+    except Exception:
+        return None
+    exp = claims.get("exp") if isinstance(claims, dict) else None
+    return int(exp) if isinstance(exp, (int, float)) else None
+
+
+def codex_access_token_expiring(auth: CodexAuth, *, within_seconds: int = 300) -> bool:
+    if auth.api_key or not auth.access_token or not auth.refresh_token:
+        return False
+    exp = _jwt_exp(auth.access_token)
+    return exp is not None and exp <= time.time() + within_seconds
+
+
+# Refresh failures that a retry can't fix: the user has to sign in again.
+_SIGNIN_GONE_MARKERS = ("refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated", "invalid_grant")
+
+
 async def maybe_refresh_codex_auth(
     *,
     codex_cli_home: str | None,
     timeout_seconds: int,
 ) -> CodexAuth:
+    """Refresh the Codex OAuth tokens in auth.json, safely.
+
+    Serialized in-process and across processes; skipped when another refresh already
+    replaced the token we started with; shielded from request cancellation; written
+    atomically, keeping every other field. Raises UpstreamHTTPError(401) when the
+    refresh token is no longer accepted (sign in again).
     """
-    Best-effort refresh for Codex OAuth tokens. This is only used when requests
-    fail with auth errors; it is not proactively refreshed by time.
-    """
-    auth = load_codex_auth(codex_cli_home=codex_cli_home)
-    if not auth.refresh_token:
-        return auth
-
-    try:
-        token_resp = await _refresh_access_token(refresh_token=auth.refresh_token, timeout_seconds=timeout_seconds)
-    except Exception:
-        return auth
-
-    access = token_resp.get("access_token")
-    refresh = token_resp.get("refresh_token") or auth.refresh_token
-    if not isinstance(access, str) or not access.strip():
-        return auth
-
-    # Persist to auth.json for subsequent requests (do not log secrets).
     path = _auth_json_path(codex_cli_home)
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raw = {}
-    except Exception:
-        raw = {}
-    tokens = raw.get("tokens")
-    if not isinstance(tokens, dict):
-        tokens = {}
-    tokens["access_token"] = access
-    if isinstance(refresh, str) and refresh.strip():
-        tokens["refresh_token"] = refresh
-    raw["tokens"] = tokens
-    raw["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    except Exception:
-        pass
+    seen = load_codex_auth(codex_cli_home=codex_cli_home)
+    return await run_shielded(_refresh_codex_auth_locked(path, codex_cli_home, seen, timeout_seconds))
 
-    return CodexAuth(
-        api_key=auth.api_key,
-        access_token=access.strip(),
-        refresh_token=(refresh.strip() if isinstance(refresh, str) and refresh.strip() else auth.refresh_token),
-        account_id=auth.account_id,
-        last_refresh=raw.get("last_refresh") if isinstance(raw.get("last_refresh"), str) else auth.last_refresh,
-    )
+
+async def _refresh_codex_auth_locked(
+    path: Path, codex_cli_home: str | None, seen: CodexAuth, timeout_seconds: int
+) -> CodexAuth:
+    async with credential_lock(path):
+        try:
+            raw = read_json_object(path)
+        except CredentialFileUnreadable:
+            # Possibly mid-write by the Codex CLI. Don't refresh or overwrite it.
+            return load_codex_auth(codex_cli_home=codex_cli_home)
+        if raw is None:
+            return seen
+        current = load_codex_auth(codex_cli_home=codex_cli_home)
+        if current.access_token != seen.access_token or current.refresh_token != seen.refresh_token:
+            # Someone (another request, the Codex CLI) refreshed while we waited.
+            return current
+        if not current.refresh_token:
+            return current
+
+        try:
+            token_resp = await _refresh_access_token(
+                refresh_token=current.refresh_token, timeout_seconds=timeout_seconds
+            )
+        except httpx.HTTPStatusError as e:
+            body = ""
+            with suppress(Exception):
+                body = e.response.text
+            if any(marker in body for marker in _SIGNIN_GONE_MARKERS):
+                raise UpstreamHTTPError(
+                    401,
+                    json.dumps(
+                        {
+                            "error": {
+                                "code": "signin_required",
+                                "message": "Codex sign-in is no longer valid; run `codex login` on the gateway host.",
+                            }
+                        }
+                    ),
+                    prefix="codex auth refresh failed",
+                ) from e
+            return current
+        except Exception:
+            return current
+
+        access = token_resp.get("access_token")
+        if not isinstance(access, str) or not access.strip():
+            return current
+        refresh = token_resp.get("refresh_token")
+        id_token = token_resp.get("id_token")
+
+        # Re-read right before writing so fields another writer added are kept.
+        try:
+            latest = read_json_object(path) or raw
+        except CredentialFileUnreadable:
+            latest = raw
+        tokens = latest.get("tokens")
+        if not isinstance(tokens, dict):
+            tokens = {}
+        tokens["access_token"] = access.strip()
+        if isinstance(refresh, str) and refresh.strip():
+            tokens["refresh_token"] = refresh.strip()
+        if isinstance(id_token, str) and id_token.strip():
+            tokens["id_token"] = id_token.strip()
+        latest["tokens"] = tokens
+        latest["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            secure_write_json(path, latest)
+        except Exception:
+            pass
+        return load_codex_auth(codex_cli_home=codex_cli_home)
+
+
+async def load_fresh_codex_auth(*, codex_cli_home: str | None, timeout_seconds: int) -> CodexAuth:
+    """auth.json, refreshed first when the access token expires within 5 minutes."""
+    auth = load_codex_auth(codex_cli_home=codex_cli_home)
+    if codex_access_token_expiring(auth):
+        try:
+            auth = await maybe_refresh_codex_auth(codex_cli_home=codex_cli_home, timeout_seconds=timeout_seconds)
+        except UpstreamHTTPError:
+            # Let the request run; the backend's 401 then reports the sign-in problem.
+            pass
+    return auth
 
 
 def build_codex_headers(

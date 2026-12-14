@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from .config import settings
+from .credstore import CredentialFileUnreadable, credential_lock, read_json_object, run_shielded, secure_write_json
 from .http_client import get_async_client, request_json_with_retries
 from .openai_compat import ChatCompletionRequest, ChatMessage, RequestInputError, normalize_message_content
 
@@ -96,8 +97,11 @@ def _load_creds(path: Path) -> ClaudeOAuthCreds:
 
 
 def _save_creds(path: Path, creds: ClaudeOAuthCreds) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload: dict[str, Any] = {}
+    # Keep fields we don't manage; write atomically with 0600.
+    try:
+        payload: dict[str, Any] = read_json_object(path) or {}
+    except CredentialFileUnreadable:
+        payload = {}
     if creds.access_token:
         payload["access_token"] = creds.access_token
     if creds.refresh_token:
@@ -106,11 +110,7 @@ def _save_creds(path: Path, creds: ClaudeOAuthCreds) -> None:
         payload["expires_at_s"] = int(creds.expires_at_s)
     if creds.token_type:
         payload["token_type"] = creds.token_type
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except Exception:
-        pass
+    secure_write_json(path, payload)
 
 
 def _is_expired(expires_at_s: int | None, *, skew_s: int = 90) -> bool:
@@ -133,14 +133,8 @@ async def _refresh_access_token(
         "refresh_token": refresh_token,
     }
     client = await get_async_client("claude-oauth")
-    resp = await request_json_with_retries(
-        client=client,
-        method="POST",
-        url=url,
-        timeout_s=timeout_s,
-        json=payload,
-        headers={"Accept": "application/json"},
-    )
+    # One attempt only: a retried refresh may resend a token the first try already spent.
+    resp = await client.post(url, timeout=timeout_s, json=payload, headers={"Accept": "application/json"})
     resp.raise_for_status()
     data = resp.json()
     if not isinstance(data, dict):
@@ -164,17 +158,30 @@ async def maybe_refresh_claude_oauth(creds_path: str) -> ClaudeOAuthCreds:
         return creds
     if not creds.refresh_token:
         return creds
+    return await run_shielded(_refresh_claude_oauth_locked(path))
 
-    oauth_client_id = settings.claude_oauth_client_id or _DEFAULT_OAUTH_CLIENT_ID
-    base_url = settings.claude_oauth_base_url
-    refreshed = await _refresh_access_token(
-        refresh_token=creds.refresh_token,
-        oauth_client_id=oauth_client_id,
-        base_url=base_url,
-        timeout_s=settings.timeout_seconds,
-    )
-    _save_creds(path, refreshed)
-    return refreshed
+
+async def _refresh_claude_oauth_locked(path: Path) -> ClaudeOAuthCreds:
+    async with credential_lock(path):
+        # Another request or process may have refreshed while we waited for the lock.
+        try:
+            read_json_object(path)
+        except CredentialFileUnreadable:
+            return _load_creds(path)
+        creds = _load_creds(path)
+        if creds.access_token and not _is_expired(creds.expires_at_s):
+            return creds
+        if not creds.refresh_token:
+            return creds
+        oauth_client_id = settings.claude_oauth_client_id or _DEFAULT_OAUTH_CLIENT_ID
+        refreshed = await _refresh_access_token(
+            refresh_token=creds.refresh_token,
+            oauth_client_id=oauth_client_id,
+            base_url=settings.claude_oauth_base_url,
+            timeout_s=settings.timeout_seconds,
+        )
+        _save_creds(path, refreshed)
+        return refreshed
 
 
 def _parse_data_url(data_url: str) -> tuple[str, str] | None:

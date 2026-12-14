@@ -41,6 +41,7 @@ from .codex_responses import (
     extract_codex_tool_calls,
     iter_codex_responses_events,
     load_codex_auth,
+    load_fresh_codex_auth,
     maybe_refresh_codex_auth,
     warmup_codex_auth,
     UpstreamHTTPError,
@@ -2042,7 +2043,9 @@ async def responses(
                 logger.info("[%s] PROMPT:\n%s", resp_id, _truncate_for_log(prompt))
 
             async def _run_native_responses_once() -> dict:
-                auth = load_codex_auth(codex_cli_home=settings.codex_cli_home)
+                auth = await load_fresh_codex_auth(
+                    codex_cli_home=settings.codex_cli_home, timeout_seconds=min(settings.timeout_seconds, 30)
+                )
                 token = auth.api_key or auth.access_token
                 if not token:
                     raise RuntimeError("Missing Codex auth token (run `codex login` to create ~/.codex/auth.json).")
@@ -2554,7 +2557,9 @@ async def chat_completions(
 
                         async def _run_codex_once(model_id: str):
                             if use_codex_backend:
-                                auth = load_codex_auth(codex_cli_home=settings.codex_cli_home)
+                                auth = await load_fresh_codex_auth(
+                                    codex_cli_home=settings.codex_cli_home, timeout_seconds=min(settings.timeout_seconds, 30)
+                                )
                                 token = auth.api_key or auth.access_token
                                 if not token:
                                     raise RuntimeError(
@@ -2876,7 +2881,9 @@ async def chat_completions(
         async def _start_codex_backend_events(codex_model: str):
             """Open the Codex backend stream and read its first event, so HTTP errors
             (429 / 401 / unsupported model) surface before we answer the client with 200."""
-            auth = load_codex_auth(codex_cli_home=settings.codex_cli_home)
+            auth = await load_fresh_codex_auth(
+                codex_cli_home=settings.codex_cli_home, timeout_seconds=min(settings.timeout_seconds, 30)
+            )
             token = auth.api_key or auth.access_token
             if not token:
                 # Best-effort refresh (e.g. first-time login) before failing.

@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from .codex_responses import build_codex_headers, load_codex_auth
+from .codex_responses import build_codex_headers, load_fresh_codex_auth
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -114,7 +114,7 @@ async def refresh_codex_models(
 ) -> list[str]:
     """Fetch the model list from the Codex backend. Best effort; returns [] on failure."""
     global _live_models
-    auth = load_codex_auth(codex_cli_home=codex_cli_home)
+    auth = await load_fresh_codex_auth(codex_cli_home=codex_cli_home, timeout_seconds=int(timeout_seconds))
     token = auth.api_key or auth.access_token
     if not token:
         return []

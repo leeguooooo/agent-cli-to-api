@@ -10,10 +10,10 @@ import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any
 
 from .config import settings
+from .credstore import secure_write_json
 from .http_client import get_async_client, request_json_with_retries
 from .openai_compat import ChatCompletionRequest, ChatMessage, RequestInputError, normalize_message_content
 
@@ -134,36 +134,12 @@ def resolve_gemini_oauth_client() -> tuple[str, str]:
 
 
 def _secure_write_json(path: Path, obj: dict[str, Any]) -> None:
-    """
-    Best-effort safe write:
-    - atomic replace
-    - 0600 file permissions (tokens may be present)
-    """
-    path = path.expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.chmod(path.parent, 0o700)
+        path.expanduser().parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.expanduser().parent, 0o700)
     except Exception:
         pass
-
-    data = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
-    with NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as f:
-        tmp = Path(f.name)
-        try:
-            os.chmod(tmp, 0o600)
-        except Exception:
-            pass
-        f.write(data)
-        f.flush()
-        try:
-            os.fsync(f.fileno())
-        except Exception:
-            pass
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except Exception:
-        pass
+    secure_write_json(path, obj)
 
 
 def _load_oauth_creds(path: str) -> GeminiOAuthCreds:
