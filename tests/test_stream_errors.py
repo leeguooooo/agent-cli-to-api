@@ -161,6 +161,15 @@ class GatewayStreamTests(unittest.TestCase):
         self.assertEqual(resp.json()["model"], "gpt-default")
         self.assertEqual(resp.headers["x-gateway-model-fallback"], "gpt-old -> gpt-default")
 
+    def test_fallback_header_survives_non_ascii_model_names(self) -> None:
+        self._patch_upstream(UpstreamHTTPError(400, UNSUPPORTED), OK_EVENTS, UpstreamHTTPError(400, UNSUPPORTED), OK_EVENTS)
+        resp = self._chat(model="模型\nx")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["x-gateway-model-fallback"], "x -> gpt-default")
+        resp = self._chat(model="模型", stream=True)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["x-gateway-model-fallback"], "? -> gpt-default")
+
     def test_fallback_off_returns_the_error(self) -> None:
         self._patch_upstream(UpstreamHTTPError(400, UNSUPPORTED))
         with mock.patch.object(server, "settings", dataclasses.replace(server.settings, codex_model_fallback=False)):
@@ -171,7 +180,9 @@ class GatewayStreamTests(unittest.TestCase):
         fake = self._patch_upstream(UpstreamHTTPError(400, UNSUPPORTED), OK_EVENTS)
         with mock.patch.object(
             server, "settings", dataclasses.replace(server.settings, codex_version_override="")
-        ), mock.patch.object(server, "refresh_codex_version", return_value=("0.170.0", "0.177.4")), mock.patch.object(
+        ), mock.patch.object(server, "_last_version_recheck", 0.0), mock.patch.object(
+            server, "refresh_codex_version", return_value=("0.170.0", "0.177.4")
+        ), mock.patch.object(
             server, "refresh_codex_models", new=mock.AsyncMock(return_value=["gpt-old"])
         ):
             resp = self._chat(model="gpt-old", stream=True)

@@ -479,6 +479,17 @@ def _is_codex_auth_error(err: BaseException) -> bool:
 
 
 _VERSION_RETRY_MARK = "\x00codex-version-retry"
+_VERSION_RECHECK_MIN_SECONDS = 60.0
+_last_version_recheck = 0.0
+
+
+def _fallback_header(requested: str, used: str) -> str:
+    """Header value naming the fallback; client-supplied names may hold anything."""
+
+    def clean(s: str) -> str:
+        return "".join(ch for ch in s if 32 <= ord(ch) < 127)[:100] or "?"
+
+    return f"{clean(requested)} -> {clean(used)}"
 
 
 async def _next_codex_model_after_unsupported(resp_id: str, model: str, tried: set[str]) -> str | None:
@@ -488,9 +499,16 @@ async def _next_codex_model_after_unsupported(resp_id: str, model: str, tried: s
        refresh the model list and retry the same model once.
     2. Otherwise fall back to the default model, unless CODEX_MODEL_FALLBACK=0.
     """
+    global _last_version_recheck
     tried.add(model)
-    if _VERSION_RETRY_MARK not in tried and not settings.codex_version_override:
+    now = time.monotonic()
+    if (
+        _VERSION_RETRY_MARK not in tried
+        and not settings.codex_version_override
+        and now - _last_version_recheck >= _VERSION_RECHECK_MIN_SECONDS
+    ):
         tried.add(_VERSION_RETRY_MARK)
+        _last_version_recheck = now
         old, new = await asyncio.to_thread(refresh_codex_version)
         if new != old:
             logger.warning("[%s] codex client version %s -> %s; retrying %s", resp_id, old, new, model)
@@ -2637,7 +2655,7 @@ async def chat_completions(
                                 raise
                         if attempt_model != codex_model:
                             # Say which model actually answered.
-                            codex_response_headers["X-Gateway-Model-Fallback"] = f"{codex_model} -> {attempt_model}"
+                            codex_response_headers["X-Gateway-Model-Fallback"] = _fallback_header(codex_model, attempt_model)
                             requested_model = attempt_model
                         text = result.text
                         usage = result.usage
@@ -2955,7 +2973,7 @@ async def chat_completions(
             stream_first_model = provider_model or settings.default_model
             prefetched_model, prefetched_events = await _open_codex_backend_stream(stream_first_model)
             if prefetched_model != stream_first_model:
-                codex_response_headers["X-Gateway-Model-Fallback"] = f"{stream_first_model} -> {prefetched_model}"
+                codex_response_headers["X-Gateway-Model-Fallback"] = _fallback_header(stream_first_model, prefetched_model)
                 requested_model = prefetched_model
 
         include_usage = _wants_stream_usage(req, request)
