@@ -51,7 +51,7 @@ def _read_base_file() -> str | None:
 
 DEFAULT_BASE = os.environ.get("CODEX_API_BASE_URL") or _read_base_file() or "http://127.0.0.1:8000"
 DEFAULT_TOKEN = os.environ.get("CODEX_API_TOKEN") or _read_token_file() or "devtoken"
-DEFAULT_MODEL = os.environ.get("CODEX_API_IMAGE_MODEL", "gpt-5.5")
+DEFAULT_MODEL = os.environ.get("CODEX_API_IMAGE_MODEL", "gpt-6.3-astra")
 
 
 def _build_prompt(user_prompt: str, size: str | None, output_format: str) -> str:

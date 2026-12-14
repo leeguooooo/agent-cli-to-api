@@ -92,7 +92,7 @@ Common options:
 | `-o`, `--out PATH` | `assets/generated/<slug>.png` | Where to write the file. Parent dirs are created. |
 | `--size` | `auto` | `1024x1024`, `1536x1024`, `1024x1536`, `2048x2048`, `3840x2160`, etc. The subscription path honours the size. |
 | `--format` | `png` | `png` \| `jpeg` \| `webp` |
-| `--model` | `gpt-5.5` | The chat model that hosts `image_generation` |
+| `--model` | `gpt-6.3-astra` | The chat model that hosts `image_generation` |
 | `--base-url` | from `$CODEX_API_BASE_URL` → `~/.config/codex-api/base_url` → `http://127.0.0.1:8000` | Override gateway URL. **Don't pass this from an agent — set the file once.** |
 | `--token` | from `$CODEX_API_TOKEN` → `~/.config/codex-api/token` → `devtoken` | Bearer token for the gateway. **Don't pass this from an agent — set the file once.** |
 | `--quiet` | off | Print only the output path on stdout |
