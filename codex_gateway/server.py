@@ -568,7 +568,7 @@ def _resolve_request_provider(req: ChatCompletionRequest) -> tuple[str, str | No
     return provider, provider_model, requested_model
 
 
-_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+_REASONING_EFFORTS = {"lowest", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
 
 
 def _normalize_reasoning_effort(raw: str | None) -> str | None:
@@ -2640,7 +2640,7 @@ async def chat_completions(
                                 disable_view_image_tool=settings.disable_view_image_tool,
                                 sandbox=settings.sandbox,
                                 skip_git_repo_check=settings.skip_git_repo_check,
-                                model_reasoning_effort=reasoning_effort,
+                                model_reasoning_effort=("low" if reasoning_effort == "lowest" else reasoning_effort),
                                 approval_policy=settings.approval_policy,
                                 enable_search=settings.enable_search,
                                 add_dirs=settings.add_dirs,
@@ -3052,7 +3052,7 @@ async def chat_completions(
                                     disable_view_image_tool=settings.disable_view_image_tool,
                                     sandbox=settings.sandbox,
                                     skip_git_repo_check=settings.skip_git_repo_check,
-                                    model_reasoning_effort=reasoning_effort,
+                                    model_reasoning_effort=("low" if reasoning_effort == "lowest" else reasoning_effort),
                                     approval_policy=settings.approval_policy,
                                     enable_search=settings.enable_search,
                                     add_dirs=settings.add_dirs,

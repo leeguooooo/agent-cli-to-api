@@ -206,7 +206,8 @@ Use `CODEX_PROVIDER=auto` and select providers per-request by prefixing `model`:
   instructions (sent first in the input for GPT-6.2 and later, as Codex does) and its reasoning
   levels. `reasoning_effort` / `reasoning.effort` may be `none`, `minimal`, `low`, `medium`,
   `high`, `xhigh`, `max` (or Codex's `ultra`); a level the model doesn't take is lowered to the
-  closest one it does.
+  closest one it does. A request that names no level gets the lowest level the model offers
+  (`CODEX_MODEL_REASONING_EFFORT`, default `lowest`).
 - `system` / `developer` messages are sent as developer messages, not user messages.
 - Each conversation gets its own prompt cache key (a hash of how it starts; a client's
   `prompt_cache_key` or session id header wins), so later turns hit the cache.

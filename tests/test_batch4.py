@@ -51,6 +51,11 @@ class EffortTests(unittest.TestCase):
         self.assertEqual(resolve_codex_effort("max", model_efforts=("low", "medium", "high", "xhigh")), "xhigh")
         self.assertEqual(resolve_codex_effort("bogus", model_efforts=self.LEVELS, default="medium"), "medium")
 
+    def test_lowest_is_the_models_lowest_level(self) -> None:
+        self.assertEqual(resolve_codex_effort("lowest", model_efforts=self.LEVELS), "low")
+        self.assertEqual(resolve_codex_effort("lowest", model_efforts=("minimal", "low", "high")), "minimal")
+        self.assertEqual(resolve_codex_effort("lowest"), "low")
+
     def test_unknown_model_keeps_the_old_levels(self) -> None:
         self.assertEqual(resolve_codex_effort("xhigh"), "high")
         self.assertEqual(resolve_codex_effort(None), "medium")

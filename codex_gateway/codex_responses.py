@@ -652,12 +652,14 @@ def _instructions_after_input(model_name: str) -> bool:
 
 def resolve_codex_effort(requested: str | None, *, model_efforts: tuple[str, ...] = (), default: str | None = None) -> str:
     """The reasoning level to send: the requested one if the model takes it, else the closest
-    lower level it does take, else the model's default."""
+    lower level it does take, else the model's default. "lowest" is the model's lowest level."""
     supported = [_EFFORT_ALIASES.get(e, e) for e in model_efforts if _EFFORT_ALIASES.get(e, e) in _EFFORT_ORDER]
     if not supported:
         supported = ["low", "medium", "high"]
     fallback = default if default in supported else ("medium" if "medium" in supported else supported[0])
     effort = _EFFORT_ALIASES.get((requested or "").strip().lower(), (requested or "").strip().lower())
+    if effort == "lowest":
+        return min(supported, key=_EFFORT_ORDER.index)
     if effort in supported:
         return effort
     if effort in _EFFORT_ORDER:

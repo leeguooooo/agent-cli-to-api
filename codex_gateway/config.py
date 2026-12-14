@@ -484,9 +484,10 @@ class Settings:
     # (the reply names the model that answered and carries X-Gateway-Model-Fallback).
     # Set CODEX_MODEL_FALLBACK=0 to return the error instead.
     codex_model_fallback: bool = _env_bool("CODEX_MODEL_FALLBACK", True)
-    # Some local Codex configs default to xhigh, which is not accepted by all models.
+    # Reasoning level when the request names none. "lowest" is the lowest level the model
+    # offers (Codex /models list); low for providers without such a list.
     model_reasoning_effort: str | None = (
-        _env_str("CODEX_MODEL_REASONING_EFFORT", "low").strip() or None
+        _env_str("CODEX_MODEL_REASONING_EFFORT", "lowest").strip() or None
     )
     # If set, overrides any request-provided reasoning effort.
     force_reasoning_effort: str | None = (_env_str("CODEX_FORCE_REASONING_EFFORT", "").strip() or None)
