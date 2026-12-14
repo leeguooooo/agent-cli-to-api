@@ -2233,7 +2233,10 @@ async def anthropic_messages(
         return JSONResponse(
             status_code=result.status_code,
             content=openai_chat_completion_to_anthropic_message(body),
-            headers=dict(result.headers),
+            # The body is re-encoded, so the inner length and type must not carry over.
+            headers={
+                k: v for k, v in result.headers.items() if k.lower() not in {"content-length", "content-type"}
+            },
         )
 
     if isinstance(result, StreamingResponse):

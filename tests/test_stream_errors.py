@@ -184,6 +184,18 @@ class GatewayStreamTests(unittest.TestCase):
             self.assertEqual(resp.headers["x-gateway-model-fallback"], "gpt-5.5 -> gpt-default")
         self.assertEqual(fake.models, ["gpt-default", "gpt-default"])
 
+    def test_anthropic_reply_with_gateway_headers_has_right_length(self) -> None:
+        self._patch_upstream(OK_EVENTS)
+        with mock.patch.object(server, "is_known_codex_model", return_value=False):
+            resp = self.client.post(
+                "/v1/messages",
+                json={"model": "claude-sonnet-4-5", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}]},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(int(resp.headers["content-length"]), len(resp.content))
+        self.assertEqual(resp.json()["model"], "gpt-default")
+        self.assertEqual(resp.headers["x-gateway-model-fallback"], "claude-sonnet-4-5 -> gpt-default")
+
     def test_fallback_off_returns_the_error(self) -> None:
         self._patch_upstream(UpstreamHTTPError(400, UNSUPPORTED))
         with mock.patch.object(server, "settings", dataclasses.replace(server.settings, codex_model_fallback=False)):
