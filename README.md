@@ -182,10 +182,10 @@ Use `CODEX_PROVIDER=auto` and select providers per-request by prefixing `model`:
   `~/.codex/version.json`) and re-checks it every 10 minutes, so a CLI upgrade needs no
   restart. `CODEX_CODEX_VERSION` pins it.
 - When the backend rejects the requested model, the gateway first re-checks the client
-  version and retries the same model if it changed. Otherwise it answers with the default
-  model: the reply's `model` names the model that answered and the response carries
-  `X-Gateway-Model-Fallback: <requested> -> <used>`. Set `CODEX_MODEL_FALLBACK=0` to get
-  the upstream error instead.
+  version and retries the same model if it changed. Otherwise it returns the upstream
+  error (400 for an unsupported model). With `CODEX_MODEL_FALLBACK=1` it answers with the
+  default model instead: the reply's `model` names the model that answered and the
+  response carries `X-Gateway-Model-Fallback: <requested> -> <used>`.
 - Upstream errors keep their status (e.g. 429 with `Retry-After`; `X-Should-Retry: false`
   when the plan's usage limit is reached). An error during a stream is sent as an
   OpenAI `{"error": ...}` event (Anthropic `event: error` on `/v1/messages`) with no

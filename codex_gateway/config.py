@@ -480,10 +480,10 @@ class Settings:
     # Pinned Codex model. Empty or "auto" follows the newest model Codex lists, so new
     # OpenAI releases are picked up without a gateway release (see `default_model`).
     codex_model: str = _env_str("CODEX_MODEL", "").strip()
-    # When the backend rejects the requested model, answer with the default model instead
-    # (the reply names the model that answered and carries X-Gateway-Model-Fallback).
-    # Set CODEX_MODEL_FALLBACK=0 to return the error instead.
-    codex_model_fallback: bool = _env_bool("CODEX_MODEL_FALLBACK", True)
+    # When the backend rejects the requested model, return the error (default). Set
+    # CODEX_MODEL_FALLBACK=1 to answer with the default model instead (the reply names the
+    # model that answered and carries X-Gateway-Model-Fallback).
+    codex_model_fallback: bool = _env_bool("CODEX_MODEL_FALLBACK", False)
     # Reasoning level when the request names none. "lowest" is the lowest level the model
     # offers (Codex /models list); low for providers without such a list.
     model_reasoning_effort: str | None = (
