@@ -48,7 +48,7 @@ from .codex_responses import (
     UpstreamStreamError,
     codex_stream_error_from_event,
 )
-from .codex_models import available_codex_models, codex_model_meta, refresh_codex_models
+from .codex_models import available_codex_models, codex_model_meta, is_known_codex_model, refresh_codex_models
 from .config import refresh_codex_version, settings
 from .claude_oauth import generate_oauth as claude_oauth_generate
 from .claude_oauth import iter_oauth_stream_events as iter_claude_oauth_events
@@ -528,6 +528,17 @@ async def _next_codex_model_after_unsupported(resp_id: str, model: str, tried: s
     return None
 
 
+def _codex_model_or_default(model: str | None) -> str | None:
+    """With CODEX_MODEL_FALLBACK on, a model Codex does not list becomes None (the default model)
+    up front, so clients can send any model name without a failed upstream call first."""
+    if not model or not settings.codex_model_fallback:
+        return model
+    if is_known_codex_model(model, settings.codex_cli_home) is False:
+        logger.info("codex model not listed: %s -> default=%s", model, settings.default_model)
+        return None
+    return model
+
+
 def _should_use_codex_backend(
     *,
     provider: str,
@@ -565,6 +576,8 @@ def _resolve_request_provider(req: ChatCompletionRequest) -> tuple[str, str | No
         provider = forced_provider
         if not settings.allow_client_model_override:
             provider_model = None
+    if provider == "codex":
+        provider_model = _codex_model_or_default(provider_model)
     return provider, provider_model, requested_model
 
 
@@ -2280,6 +2293,10 @@ async def chat_completions(
         if not settings.allow_client_model_override:
             # Operator decides the provider model; ignore client-sent model strings.
             provider_model = None
+    unlisted_model: str | None = None
+    if provider == "codex" and provider_model and _codex_model_or_default(provider_model) is None:
+        unlisted_model, provider_model = provider_model, None
+        requested_model = settings.default_model
     _normalize_effort = _normalize_reasoning_effort
     request_effort_raw = _extract_reasoning_effort(req)
     request_effort = _normalize_effort(request_effort_raw)
@@ -2299,6 +2316,8 @@ async def chat_completions(
 
     codex_session_id = _extract_codex_session_id(req, request)
     codex_response_headers: dict[str, str] = {}
+    if unlisted_model:
+        codex_response_headers["X-Gateway-Model-Fallback"] = _fallback_header(unlisted_model, requested_model)
     tool_calls: list[dict[str, object]] | None = None
 
     created = int(time.time())

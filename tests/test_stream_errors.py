@@ -69,6 +69,8 @@ class GatewayStreamTests(unittest.TestCase):
         )
         self.patches = [
             mock.patch.object(server, "settings", test_settings),
+            # No model list known: these tests cover recovery after the backend rejects a model.
+            mock.patch.object(server, "is_known_codex_model", return_value=None),
             mock.patch.object(
                 server,
                 "load_codex_auth",
@@ -169,6 +171,18 @@ class GatewayStreamTests(unittest.TestCase):
         resp = self._chat(model="模型", stream=True)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.headers["x-gateway-model-fallback"], "? -> gpt-default")
+
+    def test_unlisted_model_goes_straight_to_default(self) -> None:
+        fake = self._patch_upstream(OK_EVENTS, OK_EVENTS)
+        with mock.patch.object(server, "is_known_codex_model", return_value=False):
+            resp = self._chat(model="gpt-5.5")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json()["model"], "gpt-default")
+            self.assertEqual(resp.headers["x-gateway-model-fallback"], "gpt-5.5 -> gpt-default")
+            resp = self._chat(model="gpt-5.5", stream=True)
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers["x-gateway-model-fallback"], "gpt-5.5 -> gpt-default")
+        self.assertEqual(fake.models, ["gpt-default", "gpt-default"])
 
     def test_fallback_off_returns_the_error(self) -> None:
         self._patch_upstream(UpstreamHTTPError(400, UNSUPPORTED))

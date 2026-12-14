@@ -85,6 +85,16 @@ def codex_model_meta(model: str, codex_cli_home: str | None = None) -> ModelMeta
     return _file_meta.get(model)
 
 
+def is_known_codex_model(model: str, codex_cli_home: str | None = None) -> bool | None:
+    """Whether the Codex model list has `model` (hidden models included); None when no list is known."""
+    if _live_meta:
+        return model in _live_meta
+    available_codex_models(codex_cli_home)  # refreshes the file cache when stale
+    if _file_meta:
+        return model in _file_meta
+    return None
+
+
 def parse_models_payload(payload: Any) -> list[str]:
     """Return visible model slugs ordered by priority (lowest first)."""
     if not isinstance(payload, dict):
