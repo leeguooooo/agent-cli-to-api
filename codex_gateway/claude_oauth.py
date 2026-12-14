@@ -458,6 +458,24 @@ def _extract_text_from_anthropic_response(data: Any) -> str:
     return ""
 
 
+def _tool_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
+    if not isinstance(arguments, str):
+        arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+def _extract_tool_calls_from_anthropic_response(data: Any) -> list[dict[str, Any]]:
+    """tool_use blocks as OpenAI tool_calls."""
+    if not isinstance(data, dict) or not isinstance(data.get("content"), list):
+        return []
+    calls: list[dict[str, Any]] = []
+    for item in data["content"]:
+        if isinstance(item, dict) and item.get("type") == "tool_use" and isinstance(item.get("name"), str):
+            call_id = item.get("id") if isinstance(item.get("id"), str) else f"call_{len(calls) + 1}"
+            calls.append(_tool_call(call_id, item["name"], item.get("input")))
+    return calls
+
+
 def _extract_usage_from_anthropic_response(data: Any) -> dict[str, int] | None:
     if not isinstance(data, dict):
         return None
@@ -498,7 +516,8 @@ async def generate_oauth(
     *,
     req: ChatCompletionRequest,
     model_name: str,
-) -> tuple[str, dict[str, int] | None]:
+) -> tuple[str, dict[str, int] | None, list[dict[str, Any]]]:
+    """Text, usage and tool calls (OpenAI format) of one Messages API reply."""
     t0 = time.time()
     
     # Try CLI config first, then OAuth creds
@@ -571,7 +590,11 @@ async def generate_oauth(
         resp.status_code, api_latency_ms,
     )
 
-    return _extract_text_from_anthropic_response(data), _extract_usage_from_anthropic_response(data)
+    return (
+        _extract_text_from_anthropic_response(data),
+        _extract_usage_from_anthropic_response(data),
+        _extract_tool_calls_from_anthropic_response(data),
+    )
 
 
 async def _iter_sse_events(resp: httpx.Response) -> AsyncIterator[tuple[str | None, str]]:
@@ -768,6 +791,8 @@ async def iter_oauth_stream_events(
     url = f"{base_url.rstrip('/')}/v1/messages"
 
     usage: dict[str, int] | None = None
+    # tool_use blocks by content index: id, name and the input JSON as it streams in.
+    tool_blocks: dict[int, dict[str, Any]] = {}
     client = await get_async_client("claude-stream")
     async with client.stream("POST", url, json=payload, headers=headers, timeout=settings.timeout_seconds) as resp:
         try:
@@ -782,6 +807,24 @@ async def iter_oauth_stream_events(
                     obj = json.loads(data)
                 except Exception:
                     continue
+                if isinstance(obj, dict):
+                    etype = obj.get("type")
+                    block = obj.get("content_block")
+                    if etype == "content_block_start" and isinstance(block, dict) and block.get("type") == "tool_use":
+                        tool_blocks[int(obj.get("index") or 0)] = {
+                            "id": block.get("id") or f"call_{len(tool_blocks) + 1}",
+                            "name": block.get("name") or "tool",
+                            "json": "",
+                        }
+                    elif etype == "content_block_delta" and isinstance(obj.get("delta"), dict):
+                        d = obj["delta"]
+                        tb = tool_blocks.get(int(obj.get("index") or 0))
+                        if tb is not None and d.get("type") == "input_json_delta":
+                            tb["json"] += str(d.get("partial_json") or "")
+                    elif etype == "content_block_stop":
+                        tb = tool_blocks.pop(int(obj.get("index") or 0), None)
+                        if tb is not None:
+                            yield {"type": "tool_call", "call": _tool_call(tb["id"], tb["name"], tb["json"] or "{}")}
                 delta = _extract_delta_text(obj)
                 if delta:
                     yield {

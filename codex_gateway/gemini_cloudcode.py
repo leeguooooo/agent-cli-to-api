@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import uuid
 import mimetypes
 import os
 import re
@@ -540,7 +541,7 @@ def _messages_to_cloudcode_payload(
     # Best-effort thinking budget mapping (compute only; do not ask for thought text).
     # Cloud Code Assist request schema evolves; keep this conservative to avoid 400s.
     # Only include thinking config when explicitly requesting >low effort.
-    budget_map = {"medium": 1024, "high": 8192, "xhigh": 16384}
+    budget_map = {"medium": 1024, "high": 8192, "xhigh": 16384, "max": 24576, "ultra": 24576}
     budget = budget_map.get(reasoning_effort)
     if budget is not None:
         payload["request"].setdefault("generationConfig", {})
@@ -664,6 +665,31 @@ def _extract_text_from_cloudcode_response(obj: dict[str, Any]) -> str:
     return "".join(out)
 
 
+def _extract_tool_calls_from_cloudcode_response(obj: dict[str, Any]) -> list[dict[str, Any]]:
+    """functionCall parts as OpenAI tool_calls."""
+    if isinstance(obj.get("response"), dict):
+        obj = obj["response"]  # type: ignore[assignment]
+    candidates = obj.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        return []
+    content = candidates[0].get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    calls: list[dict[str, Any]] = []
+    for p in parts if isinstance(parts, list) else []:
+        fc = p.get("functionCall") if isinstance(p, dict) else None
+        if not isinstance(fc, dict) or not isinstance(fc.get("name"), str):
+            continue
+        call_id = fc.get("id") if isinstance(fc.get("id"), str) and fc.get("id") else f"call_{uuid.uuid4().hex[:24]}"
+        calls.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": fc["name"], "arguments": json.dumps(fc.get("args") or {}, ensure_ascii=False)},
+            }
+        )
+    return calls
+
+
 def _extract_usage_from_cloudcode_response(obj: dict[str, Any]) -> dict[str, int] | None:
     if isinstance(obj.get("response"), dict):
         obj = obj["response"]  # type: ignore[assignment]
@@ -701,7 +727,7 @@ async def generate_cloudcode(
     model_name: str,
     reasoning_effort: str,
     timeout_seconds: int,
-) -> tuple[str, dict[str, int] | None]:
+) -> tuple[str, dict[str, int] | None, list[dict[str, Any]]]:
     access = await get_gemini_access_token(timeout_seconds=min(timeout_seconds, 30))
     project_id = await resolve_gemini_project_id(access_token=access, timeout_seconds=min(timeout_seconds, 30))
     payload = _messages_to_cloudcode_payload(
@@ -728,8 +754,12 @@ async def generate_cloudcode(
         raise RuntimeError(f"gemini cloudcode failed: {resp.status_code} {detail}".strip())
     obj = resp.json()
     if not isinstance(obj, dict):
-        return "", None
-    return _extract_text_from_cloudcode_response(obj), _extract_usage_from_cloudcode_response(obj)
+        return "", None, []
+    return (
+        _extract_text_from_cloudcode_response(obj),
+        _extract_usage_from_cloudcode_response(obj),
+        _extract_tool_calls_from_cloudcode_response(obj),
+    )
 
 
 async def iter_cloudcode_stream_events(
@@ -791,6 +821,11 @@ async def iter_cloudcode_stream_events(
             text = _extract_text_from_cloudcode_response(obj)
             if text:
                 evt = {"type": "message", "role": "assistant", "content": text}
+                if event_callback:
+                    event_callback(evt)
+                yield evt
+            for call in _extract_tool_calls_from_cloudcode_response(obj):
+                evt = {"type": "tool_call", "call": call}
                 if event_callback:
                     event_callback(evt)
                 yield evt

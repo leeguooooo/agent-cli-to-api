@@ -48,7 +48,7 @@ from .codex_responses import (
     UpstreamStreamError,
     codex_stream_error_from_event,
 )
-from .codex_models import available_codex_models, refresh_codex_models
+from .codex_models import available_codex_models, codex_model_meta, refresh_codex_models
 from .config import refresh_codex_version, settings
 from .claude_oauth import generate_oauth as claude_oauth_generate
 from .claude_oauth import iter_oauth_stream_events as iter_claude_oauth_events
@@ -568,12 +568,34 @@ def _resolve_request_provider(req: ChatCompletionRequest) -> tuple[str, str | No
     return provider, provider_model, requested_model
 
 
+_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+
+
 def _normalize_reasoning_effort(raw: str | None) -> str | None:
     if raw is None:
         return None
-    if raw == "none":
-        return "low"
-    return raw if raw in {"low", "medium", "high", "xhigh"} else None
+    raw = raw.strip().lower()
+    return raw if raw in _REASONING_EFFORTS else None
+
+
+def _codex_model_kwargs(model: str) -> dict[str, object]:
+    """What the Codex /models list says about a model: its instructions and reasoning levels.
+    The request conversion clamps the effort to a level the model takes."""
+    meta = codex_model_meta(model, settings.codex_cli_home)
+    if meta is None:
+        return {}
+    return {
+        "model_instructions": meta.instructions,
+        "model_efforts": meta.efforts,
+        "model_default_effort": meta.default_effort,
+    }
+
+
+def _codex_session_header(headers: dict[str, str], payload: dict, client_session_id: str | None) -> None:
+    # The backend keeps a conversation's prompt cache by session; without a client session
+    # id, use the conversation key so each conversation gets its own.
+    if not client_session_id and isinstance(payload.get("prompt_cache_key"), str):
+        headers["session_id"] = payload["prompt_cache_key"]
 
 
 def _resolve_reasoning_effort(req: ChatCompletionRequest) -> str:
@@ -2068,11 +2090,13 @@ async def responses(
                     backend_req,
                     model_name=codex_model,
                     force_stream=True,
-                    reasoning_effort_override=("high" if reasoning_effort == "xhigh" else reasoning_effort),
+                    reasoning_effort_override=reasoning_effort,
+                    **_codex_model_kwargs(codex_model),
                     allow_tools=settings.codex_allow_tools,
                     enable_search=settings.enable_search,
                     enable_image_gen=settings.enable_image_gen,
                 )
+                _codex_session_header(headers, payload, codex_session_id)
 
                 def _capture_headers(headers: dict[str, str]) -> None:
                     response_headers.update(extract_codex_usage_headers(headers))
@@ -2256,15 +2280,7 @@ async def chat_completions(
         if not settings.allow_client_model_override:
             # Operator decides the provider model; ignore client-sent model strings.
             provider_model = None
-    allowed_efforts = {"low", "medium", "high", "xhigh"}
-
-    def _normalize_effort(raw: str | None) -> str | None:
-        if raw is None:
-            return None
-        if raw == "none":
-            # Some clients send "none" to indicate minimal reasoning.
-            return "low"
-        return raw if raw in allowed_efforts else None
+    _normalize_effort = _normalize_reasoning_effort
     request_effort_raw = _extract_reasoning_effort(req)
     request_effort = _normalize_effort(request_effort_raw)
 
@@ -2581,13 +2597,13 @@ async def chat_completions(
                                     backend_req,
                                     model_name=model_id,
                                     force_stream=True,
-                                    reasoning_effort_override=(
-                                        "high" if reasoning_effort == "xhigh" else reasoning_effort
-                                    ),
+                                    reasoning_effort_override=reasoning_effort,
+                                    **_codex_model_kwargs(model_id),
                                     allow_tools=settings.codex_allow_tools,
                                     enable_search=settings.enable_search,
                                     enable_image_gen=settings.enable_image_gen,
                                 )
+                                _codex_session_header(headers, payload, codex_session_id)
                                 events = iter_codex_responses_events(
                                     base_url=settings.codex_responses_base_url,
                                     headers=headers,
@@ -2741,13 +2757,10 @@ async def chat_completions(
                                     settings.claude_oauth_creds_path,
                                 )
                             msgs = _maybe_inject_automation_guard_messages(req.messages)
-                            req2 = ChatCompletionRequest(
-                                model=req.model,
-                                messages=msgs,
-                                stream=req.stream,
-                                max_tokens=req.max_tokens,
-                            )
-                            text, usage = await claude_oauth_generate(req=req2, model_name=claude_model)
+                            # model_copy keeps tools, tool_choice and the other extra fields.
+                            req2 = req.model_copy(update={"messages": msgs})
+                            text, usage, oauth_calls = await claude_oauth_generate(req=req2, model_name=claude_model)
+                            tool_calls = oauth_calls or None
                         else:
                             cmd = [
                                 settings.claude_bin,
@@ -2794,13 +2807,14 @@ async def chat_completions(
                                     settings.gemini_oauth_creds_path,
                                 )
                             msgs = _maybe_inject_automation_guard_messages(req.messages)
-                            req2 = ChatCompletionRequest(model=req.model, messages=msgs, stream=req.stream)
-                            text, usage = await gemini_cloudcode_generate(
+                            req2 = req.model_copy(update={"messages": msgs})
+                            text, usage, cloudcode_calls = await gemini_cloudcode_generate(
                                 req2,
                                 model_name=gemini_model,
                                 reasoning_effort=reasoning_effort,
                                 timeout_seconds=settings.timeout_seconds,
                             )
+                            tool_calls = cloudcode_calls or None
                         else:
                             cmd = [settings.gemini_bin, "-o", "stream-json"]
                             if gemini_model:
@@ -2914,11 +2928,13 @@ async def chat_completions(
                 backend_req,
                 model_name=codex_model,
                 force_stream=True,
-                reasoning_effort_override=("high" if reasoning_effort == "xhigh" else reasoning_effort),
+                reasoning_effort_override=reasoning_effort,
+                **_codex_model_kwargs(codex_model),
                 allow_tools=settings.codex_allow_tools,
                 enable_search=settings.enable_search,
                 enable_image_gen=settings.enable_image_gen,
             )
+            _codex_session_header(headers, payload, codex_session_id)
 
             def _capture_headers(h: dict[str, str]) -> None:
                 codex_response_headers.update(extract_codex_usage_headers(h))
@@ -3097,12 +3113,7 @@ async def chat_completions(
                                         settings.claude_oauth_creds_path,
                                     )
                                 msgs = _maybe_inject_automation_guard_messages(req.messages)
-                                req2 = ChatCompletionRequest(
-                                    model=req.model,
-                                    messages=msgs,
-                                    stream=req.stream,
-                                    max_tokens=req.max_tokens,
-                                )
+                                req2 = req.model_copy(update={"messages": msgs})
                                 events = iter_claude_oauth_events(req=req2, model_name=claude_model)
                             else:
                                 cmd = [
@@ -3140,7 +3151,7 @@ async def chat_completions(
                                         settings.gemini_oauth_creds_path,
                                     )
                                 msgs = _maybe_inject_automation_guard_messages(req.messages)
-                                req2 = ChatCompletionRequest(model=req.model, messages=msgs, stream=req.stream)
+                                req2 = req.model_copy(update={"messages": msgs})
                                 events = iter_gemini_cloudcode_events(
                                     req2,
                                     model_name=gemini_model,
@@ -3312,6 +3323,11 @@ async def chat_completions(
                                                 evt.get("session_id"),
                                             )
                                     delta = _maybe_strip_answer_tags(extract_cursor_agent_delta(evt, assembler))
+                                elif isinstance(evt, dict) and evt.get("type") == "tool_call" and isinstance(
+                                    evt.get("call"), dict
+                                ):
+                                    # Claude / Gemini API tool calls, sent with the finish chunk.
+                                    stream_tool_items[str(evt["call"].get("id"))] = evt["call"]
                                 elif provider == "claude":
                                     delta = _maybe_strip_answer_tags(extract_claude_delta(evt, assembler))
                                 elif provider == "gemini":
@@ -3353,6 +3369,8 @@ async def chat_completions(
                         # mistake a failed reply for a complete one.
                         return
 
+                    if not stream_tool_calls and stream_tool_items:
+                        stream_tool_calls = list(stream_tool_items.values())
                     end = {
                         "id": resp_id,
                         "object": "chat.completion.chunk",
@@ -3374,7 +3392,19 @@ async def chat_completions(
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": requested_model,
-                            "choices": [{"index": 0, "delta": {"tool_calls": stream_tool_calls}, "finish_reason": None}],
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    # Chat Completions stream deltas carry each call's position;
+                                    # SDKs join argument fragments by it.
+                                    "delta": {
+                                        "tool_calls": [
+                                            {"index": i, **call} for i, call in enumerate(stream_tool_calls)
+                                        ]
+                                    },
+                                    "finish_reason": None,
+                                }
+                            ],
                         }
                         yield f"data: {json.dumps(tool_chunk, ensure_ascii=False)}\n\n"
                     yield f"data: {json.dumps(end, ensure_ascii=False)}\n\n"

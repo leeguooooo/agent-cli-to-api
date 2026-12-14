@@ -200,7 +200,16 @@ Use `CODEX_PROVIDER=auto` and select providers per-request by prefixing `model`:
   The gateway adds the native Responses `web_search` tool to Codex `/responses`
   requests.
 - `CODEX_CODEX_ALLOW_TOOLS=0` to disable Codex backend tool calls (default: enabled).
-- OpenAI `tools`/`tool_choice` are mapped for Codex backend, Claude OAuth, and Gemini CloudCode (best-effort).
+- OpenAI `tools`/`tool_choice` are mapped for Codex backend, Claude OAuth, and Gemini CloudCode,
+  and the calls come back as `tool_calls` (streaming deltas carry each call's `index`).
+- Codex backend requests follow what the Codex `/models` list says about each model: its own
+  instructions (sent first in the input for GPT-6.2 and later, as Codex does) and its reasoning
+  levels. `reasoning_effort` / `reasoning.effort` may be `none`, `minimal`, `low`, `medium`,
+  `high`, `xhigh`, `max` (or Codex's `ultra`); a level the model doesn't take is lowered to the
+  closest one it does.
+- `system` / `developer` messages are sent as developer messages, not user messages.
+- Each conversation gets its own prompt cache key (a hash of how it starts; a client's
+  `prompt_cache_key` or session id header wins), so later turns hit the cache.
 
 ### Claude direct API (recommended)
 

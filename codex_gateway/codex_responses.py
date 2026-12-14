@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -633,6 +634,58 @@ def _web_search_citation_hint_message() -> dict[str, Any]:
     }
 
 
+_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# Codex CLI's names for backend levels.
+_EFFORT_ALIASES = {"ultra": "max"}
+_GPT_VERSION_RE = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?:$|-)")
+
+
+def _instructions_after_input(model_name: str) -> bool:
+    """GPT-6.2 and later read top-level instructions after the input, which keeps them out
+    of the cached prefix; Codex sends them as the first input item instead."""
+    m = _GPT_VERSION_RE.match((model_name or "").lower())
+    if not m:
+        return False
+    major, minor = int(m.group(1)), int(m.group(2) or 0)
+    return major > 6 or (major == 6 and minor >= 2)
+
+
+def resolve_codex_effort(requested: str | None, *, model_efforts: tuple[str, ...] = (), default: str | None = None) -> str:
+    """The reasoning level to send: the requested one if the model takes it, else the closest
+    lower level it does take, else the model's default."""
+    supported = [_EFFORT_ALIASES.get(e, e) for e in model_efforts if _EFFORT_ALIASES.get(e, e) in _EFFORT_ORDER]
+    if not supported:
+        supported = ["low", "medium", "high"]
+    fallback = default if default in supported else ("medium" if "medium" in supported else supported[0])
+    effort = _EFFORT_ALIASES.get((requested or "").strip().lower(), (requested or "").strip().lower())
+    if effort in supported:
+        return effort
+    if effort in _EFFORT_ORDER:
+        rank = _EFFORT_ORDER.index(effort)
+        lower = [e for e in supported if _EFFORT_ORDER.index(e) <= rank]
+        if lower:
+            return max(lower, key=_EFFORT_ORDER.index)
+        return min(supported, key=_EFFORT_ORDER.index)
+    return fallback
+
+
+def codex_conversation_key(items: list[dict[str, Any]]) -> str | None:
+    """A stable id for a conversation: a hash of how it starts (everything up to and
+    including the first user message), which every later turn repeats. Used as the
+    prompt cache key so each conversation keeps its own cached prefix."""
+    h = hashlib.sha256()
+    for item in items:
+        h.update(json.dumps(item, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        if item.get("type") == "message" and item.get("role") == "user":
+            s = h.hexdigest()
+            return f"{s[:8]}-{s[8:12]}-{s[12:16]}-{s[16:20]}-{s[20:32]}"
+    return None
+
+
+def _developer_message(text: str) -> dict[str, Any]:
+    return {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
+
+
 def convert_chat_completions_to_codex_responses(
     req: ChatCompletionRequest,
     *,
@@ -642,10 +695,14 @@ def convert_chat_completions_to_codex_responses(
     allow_tools: bool = False,
     enable_search: bool = False,
     enable_image_gen: bool = False,
+    model_instructions: str | None = None,
+    model_efforts: tuple[str, ...] = (),
+    model_default_effort: str | None = None,
 ) -> dict[str, Any]:
-    instructions = codex_instructions_for_model(model_name)
+    # The instructions Codex itself sends this model (from the /models list), else the
+    # bundled prompt for older models.
+    instructions = model_instructions or codex_instructions_for_model(model_name)
 
-    # Codex backend requires `instructions` to match an allowlisted prompt exactly.
     out: dict[str, Any] = {
         "model": model_name,
         "stream": bool(force_stream),
@@ -659,20 +716,17 @@ def convert_chat_completions_to_codex_responses(
     }
 
     # Map reasoning.effort (OpenAI chat compat accepts `reasoning_effort`).
-    effort: str | None = None
-    if reasoning_effort_override in {"low", "medium", "high"}:
-        effort = reasoning_effort_override
-    else:
+    requested_effort: str | None = reasoning_effort_override
+    if not requested_effort:
         extra = getattr(req, "model_extra", None) or {}
         if isinstance(extra, dict):
             if isinstance(extra.get("reasoning_effort"), str):
-                effort = extra["reasoning_effort"].strip() or None
+                requested_effort = extra["reasoning_effort"].strip() or None
             reasoning = extra.get("reasoning")
-            if effort is None and isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
-                effort = reasoning["effort"].strip() or None
-    if effort not in {"low", "medium", "high"}:
-        effort = "medium"
-    out["reasoning"] = {"effort": effort, "summary": "auto"}
+            if requested_effort is None and isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
+                requested_effort = reasoning["effort"].strip() or None
+    effort = resolve_codex_effort(requested_effort, model_efforts=model_efforts, default=model_default_effort)
+    out["reasoning"] = {"effort": effort, "summary": "auto"} if effort != "none" else {"effort": "none"}
     extra = getattr(req, "model_extra", None) or {}
     if allow_tools and isinstance(extra, dict):
         tools = extra.get("tools")
@@ -706,7 +760,8 @@ def convert_chat_completions_to_codex_responses(
         # `codex exec` via this gateway instead.
         out["tool_choice"] = "none"
         out["parallel_tool_calls"] = False
-    out["include"] = ["reasoning.encrypted_content"]
+    if effort != "none":
+        out["include"] = ["reasoning.encrypted_content"]
 
     if enable_search:
         out["input"].append(_web_search_citation_hint_message())
@@ -730,9 +785,9 @@ def convert_chat_completions_to_codex_responses(
                 )
                 continue
 
-        # Codex backend does not accept role=system; map to user.
+        # The backend takes developer, not system; both say the same thing.
         if role in {"system", "developer"}:
-            role = "user"
+            role = "developer"
 
         msg: dict[str, Any] = {"type": "message", "role": role, "content": []}
         parts = _content_parts(message.content)
@@ -762,6 +817,16 @@ def convert_chat_completions_to_codex_responses(
         out["input"].append(msg)
         if role == "assistant":
             _append_function_calls_from_message(out["input"], message)
+
+    extra = getattr(req, "model_extra", None) or {}
+    client_key = extra.get("prompt_cache_key") if isinstance(extra, dict) else None
+    if isinstance(client_key, str) and client_key.strip():
+        out["prompt_cache_key"] = client_key.strip()[:128]
+    else:
+        out["prompt_cache_key"] = codex_conversation_key(out["input"]) or _INSTALLATION_ID
+
+    if _instructions_after_input(model_name):
+        out["input"].insert(0, _developer_message(out.pop("instructions")))
 
     return out
 

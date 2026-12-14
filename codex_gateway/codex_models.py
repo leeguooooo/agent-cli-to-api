@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,48 @@ _FILE_CACHE_TTL_SECONDS = 60.0
 _live_models: list[str] = []
 _file_models: list[str] = []
 _file_checked_at = 0.0
+# Per model: the instructions Codex sends it and the reasoning levels it takes.
+_live_meta: dict[str, "ModelMeta"] = {}
+_file_meta: dict[str, "ModelMeta"] = {}
+
+
+@dataclass(frozen=True)
+class ModelMeta:
+    instructions: str | None
+    efforts: tuple[str, ...]
+    default_effort: str | None
+
+
+def parse_models_meta(payload: Any) -> dict[str, ModelMeta]:
+    """Instructions and reasoning levels per slug, from a /models answer or models_cache.json."""
+    out: dict[str, ModelMeta] = {}
+    if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+        return out
+    for item in payload["models"]:
+        if not isinstance(item, dict) or not isinstance(item.get("slug"), str):
+            continue
+        messages = item.get("model_messages") if isinstance(item.get("model_messages"), dict) else {}
+        instructions = messages.get("instructions_template") or item.get("base_instructions")
+        levels = item.get("supported_reasoning_levels")
+        efforts = tuple(
+            lvl["effort"]
+            for lvl in (levels if isinstance(levels, list) else [])
+            if isinstance(lvl, dict) and isinstance(lvl.get("effort"), str)
+        )
+        default = item.get("default_reasoning_level")
+        out[item["slug"].strip()] = ModelMeta(
+            instructions=instructions if isinstance(instructions, str) and instructions.strip() else None,
+            efforts=efforts,
+            default_effort=default if isinstance(default, str) else None,
+        )
+    return out
+
+
+def codex_model_meta(model: str, codex_cli_home: str | None = None) -> ModelMeta | None:
+    if model in _live_meta:
+        return _live_meta[model]
+    available_codex_models(codex_cli_home)  # refreshes the file cache when stale
+    return _file_meta.get(model)
 
 
 def parse_models_payload(payload: Any) -> list[str]:
@@ -73,7 +116,8 @@ def _cache_files(codex_cli_home: str | None) -> list[Path]:
 
 
 def _read_cache_files(codex_cli_home: str | None) -> list[str]:
-    best: tuple[str, list[str]] | None = None
+    global _file_meta
+    best: tuple[str, list[str], dict[str, ModelMeta]] | None = None
     for path in _cache_files(codex_cli_home):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -84,7 +128,9 @@ def _read_cache_files(codex_cli_home: str | None) -> list[str]:
             continue
         fetched_at = data.get("fetched_at") if isinstance(data.get("fetched_at"), str) else ""
         if best is None or fetched_at > best[0]:
-            best = (fetched_at, models)
+            best = (fetched_at, models, parse_models_meta(data))
+    if best:
+        _file_meta = best[2]
     return best[1] if best else []
 
 
@@ -113,7 +159,7 @@ async def refresh_codex_models(
     timeout_seconds: float = 20.0,
 ) -> list[str]:
     """Fetch the model list from the Codex backend. Best effort; returns [] on failure."""
-    global _live_models
+    global _live_models, _live_meta
     auth = await load_fresh_codex_auth(codex_cli_home=codex_cli_home, timeout_seconds=int(timeout_seconds))
     token = auth.api_key or auth.access_token
     if not token:
@@ -130,7 +176,9 @@ async def refresh_codex_models(
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             resp = await client.get(url, params={"client_version": version}, headers=headers)
         resp.raise_for_status()
-        models = parse_models_payload(resp.json())
+        payload = resp.json()
+        models = parse_models_payload(payload)
+        meta = parse_models_meta(payload)
     except Exception as e:
         logger.warning("[codex-models] refresh failed: %s", e)
         return []
@@ -138,4 +186,6 @@ async def refresh_codex_models(
         if models != _live_models:
             logger.info("[codex-models] latest=%s available=%s", models[0], ",".join(models))
         _live_models = models
+        if meta:
+            _live_meta = meta
     return models
